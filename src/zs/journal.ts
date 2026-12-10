@@ -17,7 +17,7 @@ import {
   ownsRecord,
 } from '@txnlab/zerosignal'
 
-const KEY = 'zs-connect-demo:tickets'
+const KEY = 'zs-assistant-demo:tickets'
 
 // JSON has no bigint and no bytes, and a record holds both (the escrow app's
 // id, the receipt's digest). Tagged on the way in and restored on the way out,

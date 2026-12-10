@@ -15,8 +15,8 @@ const SessionContext = createContext<AssistantSession | null>(null)
 
 /**
  * Makes the page's one session and runs its lifecycle with the component:
- * started on mount, stopped on unmount, and the client closed on `pagehide`.
- * The options are read once.
+ * started on mount, stopped on unmount, and the client closed when the page
+ * unloads. The options are read once.
  */
 export function useAssistantSessionLifecycle(
   opts: SessionOptions,
@@ -24,9 +24,14 @@ export function useAssistantSessionLifecycle(
   const [session] = useState(() => createAssistantSession(opts))
   useEffect(() => {
     session.init()
-    // An answer in flight is left to the journal: the next visit finishes
-    // paying for it.
-    const onPageHide = () => session.closeNow()
+    // `pagehide` also fires for a page going into the back/forward cache
+    // (`persisted`), which may come back with Back. That page keeps its
+    // client and conversation as they are: closing the client there would
+    // leave the chat sending through a closed one after Back, and starting
+    // a new one on `pageshow` would leave a moment in which it still could.
+    const onPageHide = (e: PageTransitionEvent) => {
+      if (!e.persisted) session.closeNow()
+    }
     window.addEventListener('pagehide', onPageHide)
     return () => {
       window.removeEventListener('pagehide', onPageHide)

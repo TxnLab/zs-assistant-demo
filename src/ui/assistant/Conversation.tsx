@@ -1,7 +1,9 @@
 import { useLayoutEffect, useRef } from 'react'
 
 import type { ChatState, PendingApproval } from '../../assistant'
+import { useAssistantPanel } from '../AssistantPanel'
 import { ApprovalCard, proposalTitle } from './ApprovalCard'
+import { usePendingApprovals } from './session-context'
 import { TurnView } from './TurnView'
 
 export const STARTERS = [
@@ -37,7 +39,6 @@ export function Conversation({
   }, [chat, approvals])
 
   const running = chat.turns.find((t) => t.running)
-  const newest = approvals.at(-1)
 
   return (
     <div
@@ -84,12 +85,28 @@ export function Conversation({
           tool waiting on a card nobody can see would hang the answer. */}
       {!running &&
         approvals.map((p) => <ApprovalCard key={p.id} pending={p} />)}
-
-      <p className="sr-only" aria-live="assertive">
-        {newest
-          ? `Approval needed: ${proposalTitle(newest.proposal)}. Approve or decline below.`
-          : ''}
-      </p>
     </div>
+  )
+}
+
+/**
+ * Says out loud that a change waits for approval. It lives outside the
+ * assistant panel: a closed sheet is `inert`, and a live region inside it
+ * would say nothing.
+ */
+export function ApprovalAnnouncer() {
+  const approvals = usePendingApprovals()
+  const { isSheet, isOpen } = useAssistantPanel()
+  const newest = approvals.at(-1)
+  const where =
+    isSheet && !isOpen
+      ? 'Open the assistant to approve or decline it.'
+      : 'Approve or decline it in the assistant.'
+  return (
+    <p className="sr-only" aria-live="assertive">
+      {newest
+        ? `Approval needed: ${proposalTitle(newest.proposal)}. ${where}`
+        : ''}
+    </p>
   )
 }

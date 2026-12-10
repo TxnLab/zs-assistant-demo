@@ -25,8 +25,14 @@ const SEED = 0x5eed2026
 const MONTHS = 12
 
 // Each month gets its own generator, keyed by the calendar month and not by
-// how far back it is. Two seeds taken on different days therefore agree on
-// every row both contain, and only the dates that have not happened yet differ.
+// how far back it is, so a month's everyday rows come out the same in any
+// window that holds it (bar a cent's nudge where one would land on a story
+// row, below). The story rows (the price rise, the trip, the double
+// charge, the refunds, the uncategorised ones) are placed by how far back
+// the month is, so they move as the window does, and ids count from the
+// window's oldest row. Within one calendar month, then, an earlier day's
+// seed is a prefix of a later day's, ids included; across a month change
+// rows and ids both differ.
 function mulberry32(a: number): () => number {
   return () => {
     a = (a + 0x6d2b79f5) | 0

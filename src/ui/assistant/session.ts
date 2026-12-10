@@ -2,7 +2,7 @@
  * The assistant's lifecycle, in one place, outside React:
  *
  *   saved account ─▶ startClient ─▶ loadModels ─▶ createChat     (start)
- *   chat.clear() ─▶ stopClient                                   (stop)
+ *   chat.clear() ─▶ chat.idle() ─▶ stopClient                    (stop)
  *
  * plus Connect (a first account, a top-up, or a new account after the user
  * switched the app off), the balance, and forgetting the account. The page
@@ -12,7 +12,6 @@
  * `SessionDeps`, so tests swap them for fakes.
  */
 import type { Client, NetworkName } from '@txnlab/zerosignal'
-import type { ConnectResult } from '@txnlab/zerosignal/connect'
 
 import {
   contextPack,
@@ -24,6 +23,7 @@ import type { Approvals, Chat, ToolDeps } from '../../assistant'
 import type { Store } from '../../data'
 import {
   NETWORK,
+  errorLine,
   forgetAccount,
   loadAccount,
   loadModels,
@@ -34,18 +34,27 @@ import {
   stopClient,
   toAppAccount,
 } from '../../zs'
-import type { AppAccount, AssistantModel } from '../../zs'
+import type {
+  AppAccount,
+  AssistantModel,
+  ConnectOptions,
+  ConnectResult,
+} from '../../zs'
 import { parseAmount } from './format'
 
 /** The name ZeroSignal shows the user when this app asks for an account. */
 export const APP_NAME = 'Spending'
 
+/**
+ * How long a stop waits for the chat's answers to finish paying before it
+ * stops the client. An aborted answer can take up to 10 s to read its
+ * receipt, and a client stopped before then never pays for it in this tab.
+ */
+export const IDLE_WAIT_MS = 12_000
+
 export interface SessionDeps {
   network: NetworkName
-  openConnect: (opts: {
-    appName: string
-    cap?: bigint
-  }) => Promise<ConnectResult>
+  openConnect: (opts: ConnectOptions) => Promise<ConnectResult>
   toAppAccount: typeof toAppAccount
   loadAccount: typeof loadAccount
   saveAccount: typeof saveAccount
@@ -94,7 +103,7 @@ export interface ConnectForm {
   open: boolean
   /** Which explanation leads the form. */
   reason: 'first' | 'add-money' | 'closed'
-  /** Waiting for the ZeroSignal window. */
+  /** A ZeroSignal window is open and its answer not yet in. */
   busy: boolean
   /** The last attempt's outcome, or an amount problem. */
   message: string | null
@@ -125,7 +134,11 @@ export interface AssistantSession {
   init(): void
   /** Stops the chat and the client, as on unmount. */
   dispose(): Promise<void>
-  /** Closes the client at once, for `pagehide`: the journal finishes the rest next visit. */
+  /**
+   * For a `pagehide` that unloads the page: closes the client at once, as
+   * nothing after this runs. Tickets still open stay in the journal, for the
+   * next Client that sweeps it.
+   */
   closeNow(): void
   /**
    * Must be called synchronously from the click handler: it opens the
@@ -175,6 +188,18 @@ function resultLine(result: Exclude<ConnectResult, { kind: 'approved' }>) {
   }
 }
 
+/** Waits for `done`, or `ms`, whichever comes first. Never rejects. */
+function atMost(done: Promise<void>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    const finish = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    done.then(finish, finish)
+  })
+}
+
 export function createAssistantSession(opts: SessionOptions): AssistantSession {
   const deps = opts.deps ?? realDeps
   const approvals = createApprovals()
@@ -196,6 +221,18 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
   // belongs to a session that has since been replaced, and drops its result.
   let generation = 0
   let starting: AbortController | null = null
+  // Numbers each ZeroSignal window, the same way: only the newest one's
+  // answer is acted on. The controller closes the window it belongs to.
+  let attempt = 0
+  let attemptAbort: AbortController | null = null
+  // A client holds the account's lock (`startClient`) until it is stopped,
+  // and a start that has not yet answered may hold it too. A start made
+  // before they let go would read this tab's own client as another tab's
+  // and fail, as React's StrictMode remount or a Forget then Connect would.
+  // So starts wait for every stop, and every superseded start, under way.
+  let releasing = 0
+  let released: Promise<void> = Promise.resolve()
+  let opening: Promise<unknown> | null = null
 
   function set(change: Partial<SessionState>): void {
     state = { ...state, ...change }
@@ -204,6 +241,28 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
 
   function setForm(change: Partial<ConnectForm>): void {
     set({ connect: { ...state.connect, ...change } })
+  }
+
+  /**
+   * The form opened for `reason`. A window still open keeps the form busy
+   * and its "waiting" line: its answer is still to come, and a second window
+   * must not be opened beside it.
+   */
+  function openForm(reason: ConnectForm['reason']): ConnectForm {
+    const busy = attemptAbort !== null
+    return {
+      open: true,
+      reason,
+      busy,
+      message: busy ? state.connect.message : null,
+    }
+  }
+
+  /** Closes the ZeroSignal window, if one is open, and ignores its answer. */
+  function endAttempt(): void {
+    attempt++
+    attemptAbort?.abort()
+    attemptAbort = null
   }
 
   const tools = spendingTools({
@@ -219,6 +278,25 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     return state.models.find((m) => m.id === state.modelId) ?? state.models[0]
   }
 
+  function track(work: Promise<unknown>): void {
+    releasing++
+    const done = work.then(
+      () => void releasing--,
+      () => void releasing--,
+    )
+    released = Promise.all([released, done]).then(() => {})
+  }
+
+  // A client that fails to stop has nothing left to give this session; the
+  // next one must start regardless.
+  async function stopQuietly(c: Client): Promise<void> {
+    try {
+      await deps.stopClient(c)
+    } catch (err) {
+      console.warn('Stopping the ZeroSignal client failed:', err)
+    }
+  }
+
   async function start(account: AppAccount): Promise<void> {
     const mine = ++generation
     starting?.abort()
@@ -232,21 +310,30 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       models: [],
       modelId: null,
       balance: { kind: 'reading' },
-      connect: closedForm,
+      connect: attemptAbort ? state.connect : closedForm,
     })
 
+    if (releasing > 0) {
+      await released
+      if (mine !== generation) return
+    }
+    const pending = deps.startClient(account, controller.signal)
+    // Registered before the await below, so it runs first: a client that
+    // arrives after a stop is stopped here, and never used.
+    opening = pending.then(
+      (c) => (mine !== generation ? stopQuietly(c) : undefined),
+      () => {},
+    )
     let started: Client
     try {
-      started = await deps.startClient(account, controller.signal)
+      started = await pending
     } catch (err) {
       if (mine !== generation) return
-      set({ phase: 'failed', error: `Could not start: ${message(err)}` })
+      set({ phase: 'failed', error: errorLine(err) })
       return
     }
-    if (mine !== generation) {
-      void deps.stopClient(started)
-      return
-    }
+    if (mine !== generation) return
+    opening = null
     client = started
     void refreshBalance()
 
@@ -257,7 +344,7 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       if (mine !== generation) return
       set({
         phase: 'failed',
-        error: `Could not list the models: ${message(err)}`,
+        error: `Could not list the models. ${errorLine(err)}`,
       })
       return
     }
@@ -284,17 +371,46 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     })
   }
 
-  /** Ends the answer under way, then the client once its payments are sent. */
-  async function stop(): Promise<void> {
+  /**
+   * Ends the answer under way, waits (a bounded time) for the chat's answers
+   * to finish paying, then stops the client once its own payments are sent.
+   * Never rejects.
+   */
+  function stop(): Promise<void> {
     generation++
     starting?.abort()
     starting = null
+    if (opening) track(opening)
+    opening = null
     // Clearing aborts the running answer, and with it any approval it waits on.
-    state.chat?.clear()
+    const chat = state.chat
+    chat?.clear()
     const old = client
     client = null
     set({ chat: null })
-    if (old) await deps.stopClient(old)
+    const work = (async () => {
+      if (chat) await atMost(chat.idle(), IDLE_WAIT_MS)
+      if (old) await stopQuietly(old)
+    })()
+    track(work)
+    return work
+  }
+
+  /**
+   * Stops, then starts `account` unless something else (a Forget, another
+   * start) took over the session while the stop was under way.
+   */
+  async function restart(
+    account: AppAccount,
+    change: Partial<SessionState> = {},
+  ): Promise<void> {
+    const stopped = stop()
+    // Read after stop() has bumped it: any later change is someone else's.
+    const mine = generation
+    set({ phase: 'starting', account, error: null, ...change })
+    await stopped
+    if (mine !== generation) return
+    await start(account)
   }
 
   async function onConnected(
@@ -312,10 +428,7 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     // A new account: the first connect, or the one after a switch-off. The
     // old client can take seconds to finish sending its payments, so the
     // panel says it is starting meanwhile.
-    const stopped = stop()
-    set({ phase: 'starting', account: next, notice, connect: closedForm })
-    await stopped
-    await start(next)
+    await restart(next, { notice, connect: closedForm })
   }
 
   async function refreshBalance(): Promise<void> {
@@ -328,10 +441,7 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       const micro = await deps.readBalance(c, account.address)
       if (client !== c) return
       if (micro === null) {
-        set({
-          balance: { kind: 'closed' },
-          connect: { open: true, reason: 'closed', busy: false, message: null },
-        })
+        set({ balance: { kind: 'closed' }, connect: openForm('closed') })
         return
       }
       set({ balance: { kind: 'ok', micro } })
@@ -357,17 +467,19 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       if (saved) {
         void start(saved)
       } else {
-        set({
-          phase: 'no-account',
-          connect: { ...closedForm, open: true, reason: 'first' },
-        })
+        set({ phase: 'no-account', connect: openForm('first') })
       }
     },
 
-    dispose: stop,
+    dispose() {
+      endAttempt()
+      return stop()
+    },
 
     closeNow() {
-      void client?.close()
+      void client?.close().catch((err: unknown) => {
+        console.warn('Closing the ZeroSignal client failed:', err)
+      })
     },
 
     connect(amountText) {
@@ -377,49 +489,65 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
         setForm({ message: amount.error })
         return
       }
+      endAttempt()
+      const mine = attempt
+      const controller = new AbortController()
+      attemptAbort = controller
       setForm({ busy: true, message: 'Waiting for ZeroSignal…' })
       // openConnect() opens the ZeroSignal popup inside this call, and a
       // browser allows a popup only while the click that asked for it is
       // still being handled. So nothing may be awaited before it: not here,
       // and not in the click handler that calls connect().
-      deps.openConnect({ appName: APP_NAME, cap: amount.micro }).then(
-        async (result) => {
-          if (result.kind !== 'approved') {
-            setForm({ busy: false, message: resultLine(result) })
-            return
-          }
-          setForm({ busy: false, message: null })
-          await onConnected(result)
-        },
-        (err: unknown) =>
-          setForm({
-            busy: false,
-            message: `Connecting failed: ${message(err)}`,
-          }),
-      )
+      deps
+        .openConnect({
+          appName: APP_NAME,
+          cap: amount.micro,
+          signal: controller.signal,
+        })
+        .then(
+          async (result) => {
+            if (mine !== attempt) return
+            attemptAbort = null
+            if (result.kind !== 'approved') {
+              setForm({ busy: false, message: resultLine(result) })
+              return
+            }
+            setForm({ busy: false, message: null })
+            await onConnected(result)
+          },
+          (err: unknown) => {
+            if (mine !== attempt) return
+            attemptAbort = null
+            setForm({
+              busy: false,
+              message: `Connecting failed: ${message(err)}`,
+            })
+          },
+        )
     },
 
     showConnect(reason) {
-      set({
-        connect: { open: true, reason, busy: false, message: null },
-      })
+      set({ connect: openForm(reason) })
     },
 
     hideConnect() {
       // With no usable account the form is all there is to show.
       if (!state.account || state.balance.kind === 'closed') return
-      set({ connect: closedForm })
+      // A window still open stays open: its answer is still acted on.
+      set({ connect: { ...state.connect, open: false } })
     },
 
     retry() {
       const account = state.account
       if (!account) return
-      void stop().then(() => start(account))
+      void restart(account)
     },
 
     async forget() {
       // The page lets go of the account at once; the old client finishes
-      // sending its payments behind it.
+      // sending its payments behind it. A ZeroSignal window still open is
+      // closed, so an approval in it can't bring an account back.
+      endAttempt()
       const stopped = stop()
       deps.forgetAccount()
       set({
@@ -429,7 +557,7 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
         models: [],
         modelId: null,
         balance: { kind: 'none' },
-        connect: { ...closedForm, open: true, reason: 'first' },
+        connect: openForm('first'),
         notice: null,
       })
       await stopped

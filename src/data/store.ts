@@ -19,6 +19,12 @@ export interface Store {
 
 type StoreStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
+/** Where `storage` events arrive: `window`, unless a test passes its own. */
+type StorageEvents = Pick<
+  EventTarget,
+  'addEventListener' | 'removeEventListener'
+>
+
 export const STORAGE_KEY = 'zs-assistant-demo:data'
 const VERSION = 1
 
@@ -73,6 +79,10 @@ function parse(raw: string | null): SpendingData | null {
   }
 }
 
+function defaultEvents(): StorageEvents | undefined {
+  return typeof window === 'undefined' ? undefined : window
+}
+
 function defaultStorage(): StoreStorage | undefined {
   // Merely reading `localStorage` throws when site data is blocked.
   try {
@@ -83,9 +93,24 @@ function defaultStorage(): StoreStorage | undefined {
 }
 
 export function createStore(
-  opts: { storage?: StoreStorage; now?: () => Date } = {},
+  opts: {
+    storage?: StoreStorage
+    now?: () => Date
+    /**
+     * Where another tab's writes to `storage` are announced. Defaults to
+     * `window` with the default storage, and to none with a storage passed
+     * in, whose writes no other tab sees.
+     */
+    events?: StorageEvents
+  } = {},
 ): Store {
   const storage = 'storage' in opts ? opts.storage : defaultStorage()
+  const events =
+    'events' in opts
+      ? opts.events
+      : 'storage' in opts
+        ? undefined
+        : defaultEvents()
   const now = opts.now ?? (() => new Date())
   const listeners = new Set<() => void>()
 
@@ -97,13 +122,20 @@ export function createStore(
     }
   }
 
-  function load(): SpendingData {
-    let saved: SpendingData | null = null
+  function read(): SpendingData | null {
     try {
-      saved = parse(storage?.getItem(STORAGE_KEY) ?? null)
+      return parse(storage?.getItem(STORAGE_KEY) ?? null)
     } catch {
       // An unreadable store is treated like an empty one.
+      return null
     }
+  }
+
+  // Saved data that is missing, unreadable or fails validation is replaced
+  // by the seed, and the seed is written over it: whatever the user had
+  // changed in it is gone.
+  function load(): SpendingData {
+    const saved = read()
     if (saved) return saved
     const fresh = seedData(now())
     save(fresh)
@@ -112,11 +144,28 @@ export function createStore(
 
   let data = load()
 
+  function emit(): void {
+    for (const l of [...listeners]) l()
+  }
+
   function commit(next: SpendingData): void {
     data = next
     save(next)
-    for (const l of [...listeners]) l()
+    emit()
   }
+
+  // Every save writes the whole copy this tab holds, so a tab that never
+  // heard another's change would write over it with its next one. Another
+  // tab's save is taken in here as it happens. One that does not validate,
+  // or a removal, is not: this tab keeps what it has, and its next change
+  // writes that back.
+  events?.addEventListener('storage', (e) => {
+    if ((e as StorageEvent).key !== STORAGE_KEY) return
+    const saved = read()
+    if (!saved) return
+    data = saved
+    emit()
+  })
 
   return {
     get: () => data,

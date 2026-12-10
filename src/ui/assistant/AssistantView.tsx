@@ -122,7 +122,9 @@ function Notice({
 }) {
   return (
     <div className="assistant-scroll">
-      <div className="assistant-notice-block" role={role}>
+      {/* Focusable from script only, for focus that had nowhere else to go
+          (the connect form it replaced, say). */}
+      <div className="assistant-notice-block" role={role} tabIndex={-1}>
         <p className="notice-title">{title}</p>
         <div className="notice-body">{children}</div>
       </div>

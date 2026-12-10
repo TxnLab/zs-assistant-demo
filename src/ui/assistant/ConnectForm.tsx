@@ -91,7 +91,9 @@ export function ConnectForm() {
         <button
           type="submit"
           className="button button--primary button--large"
-          disabled={connect.busy}
+          // Not `disabled`: a disabled button drops focus to the page while
+          // the ZeroSignal window is open. `connect` ignores a second press.
+          aria-disabled={connect.busy}
         >
           {connect.reason === 'add-money' ? 'Add money' : 'Connect ZeroSignal'}
         </button>

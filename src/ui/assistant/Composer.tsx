@@ -4,6 +4,9 @@ import type { KeyboardEvent } from 'react'
 import type { AssistantModel } from '../../zs'
 import { rateLabel, rateShort } from './format'
 
+/** The question box's id, so focus can be sent back to it. */
+export const COMPOSER_ID = 'assistant-question'
+
 export function Composer({
   busy,
   models,
@@ -52,12 +55,12 @@ export function Composer({
         send()
       }}
     >
-      <label className="sr-only" htmlFor={`${ids}-q`}>
+      <label className="sr-only" htmlFor={COMPOSER_ID}>
         Ask the assistant
       </label>
       <div className="composer-box">
         <textarea
-          id={`${ids}-q`}
+          id={COMPOSER_ID}
           rows={2}
           placeholder="Ask about your spending…"
           value={text}

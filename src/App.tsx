@@ -4,6 +4,7 @@ import { monthsWithData } from './data'
 import type { Store } from './data'
 import { AccountChip } from './ui/assistant/AccountChip'
 import { AssistantView, NewChatButton } from './ui/assistant/AssistantView'
+import { ApprovalAnnouncer } from './ui/assistant/Conversation'
 import type { SessionDeps } from './ui/assistant/session'
 import {
   SessionProvider,
@@ -28,11 +29,8 @@ import { TransactionTable } from './ui/TransactionTable'
 const realNow = () => new Date()
 
 /** What the assistant changed, lit up on the page so the eye finds it. */
-const showChange: ToolDeps['onChanged'] = ({ transactionIds, category }) =>
-  highlight([
-    ...(transactionIds ?? []),
-    ...(category ? [categoryKey(category)] : []),
-  ])
+const showChange: ToolDeps['onChanged'] = ({ transactionIds, categories }) =>
+  highlight([...(transactionIds ?? []), ...(categories ?? []).map(categoryKey)])
 
 export function App({
   store,
@@ -103,6 +101,10 @@ function Spending({
             month={month}
             onMonthChange={setPicked}
             onReset={() => {
+              // Ids are positions in the seed, so after a reset a card still
+              // open could name other rows, and the conversation is about
+              // data that is gone. Clearing ends it, and any card with it.
+              session.get().chat?.clear()
               clearHighlights()
               store.reset()
             }}
@@ -153,6 +155,7 @@ function Spending({
           <AssistantView />
         </AssistantPanel>
         <Toggle />
+        <ApprovalAnnouncer />
       </div>
     </SessionProvider>
   )

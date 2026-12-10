@@ -16,6 +16,8 @@ import {
   useState,
 } from 'react'
 import type { ReactNode } from 'react'
+import { COMPOSER_ID } from './assistant/Composer'
+import { firstControl, keepFocusIn } from './focus-rescue'
 import { ChatIcon, CloseIcon } from './icons'
 import { useMediaQuery } from './use-media-query'
 
@@ -24,6 +26,7 @@ export const NARROW_QUERY = '(max-width: 899.98px)'
 
 const TOGGLE_ID = 'assistant-toggle'
 const PANEL_ID = 'assistant'
+const TITLE_ID = 'assistant-title'
 
 export interface AssistantPanelState {
   /** True below the breakpoint, where the panel is a sheet over the page. */
@@ -58,7 +61,11 @@ export function AssistantPanelProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!isOpen) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') state.close()
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return
+      // A control that answers Escape itself (a select closing its list, a
+      // search field clearing) keeps it; Escape from anywhere else closes.
+      if (usesEscape(e.target)) return
+      state.close()
     }
     document.addEventListener('keydown', onKeyDown)
     // The page behind a sheet must not scroll under the user's thumb.
@@ -72,6 +79,11 @@ export function AssistantPanelProvider({ children }: { children: ReactNode }) {
   }, [isOpen, state])
 
   return <PanelContext value={state}>{children}</PanelContext>
+}
+
+function usesEscape(target: EventTarget | null): boolean {
+  if (target instanceof HTMLSelectElement) return true
+  return target instanceof HTMLInputElement && target.type === 'search'
 }
 
 export function useAssistantPanel(): AssistantPanelState {
@@ -128,11 +140,27 @@ export function AssistantPanel({
   const { isSheet, isOpen, close } = useAssistantPanel()
   const hidden = isSheet && !isOpen
   const closeRef = useRef<HTMLButtonElement>(null)
+  const asideRef = useRef<HTMLElement>(null)
 
   // Focus moves into the sheet as it opens; `close()` hands it back to the toggle.
   useEffect(() => {
     if (isOpen) closeRef.current?.focus()
   }, [isOpen])
+
+  // What has focus in here often goes away under it: an answered approval
+  // card, "New chat" once the chat is empty, the connect form once connected.
+  // Focus goes to the question box, or the first thing there is to use.
+  useEffect(() => {
+    const aside = asideRef.current
+    if (!aside) return
+    return keepFocusIn(
+      aside,
+      () =>
+        document.getElementById(COMPOSER_ID) ??
+        firstControl(aside.querySelector('.assistant-body')) ??
+        document.getElementById(TITLE_ID),
+    )
+  }, [])
 
   return (
     <>
@@ -144,18 +172,20 @@ export function AssistantPanel({
         />
       )}
       <aside
+        ref={asideRef}
         id={PANEL_ID}
         className="assistant"
         data-layout={isSheet ? 'sheet' : 'docked'}
         data-open={isOpen || undefined}
         role={isOpen ? 'dialog' : undefined}
         aria-modal={isOpen || undefined}
-        aria-labelledby="assistant-title"
+        aria-labelledby={TITLE_ID}
         // A closed sheet stays mounted (see above) but must be unreachable.
         inert={hidden}
       >
         <div className="assistant-head">
-          <h2 className="assistant-title" id="assistant-title">
+          {/* Focusable from script only: the last place focus can land. */}
+          <h2 className="assistant-title" id={TITLE_ID} tabIndex={-1}>
             {title}
           </h2>
           <div className="assistant-actions">

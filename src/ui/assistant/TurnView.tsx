@@ -122,16 +122,8 @@ export function LookupList({ activity }: { activity: readonly Activity[] }) {
               <CloseIcon />
             )}
           </span>
-          <span className="lookup-label">
-            {a.kind === 'web' ? 'Web: ' : ''}
-            {a.url ? (
-              <a href={a.url} target="_blank" rel="noopener noreferrer">
-                {a.label}
-              </a>
-            ) : (
-              a.label
-            )}
-          </span>{' '}
+          {/* Labels are written as sentences ("Searched the web for …"). */}
+          <span className="lookup-label">{a.label}</span>{' '}
           {/* The state in words: the icon alone would be colour and shape. */}
           <span className={a.state === 'failed' ? 'lookup-state' : 'sr-only'}>
             {STATE_WORDS[a.state]}

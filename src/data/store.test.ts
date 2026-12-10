@@ -259,4 +259,63 @@ describe('createStore', () => {
       expect(createStore({ storage, now: NOW }).get()).toEqual(seedData(day))
     })
   })
+
+  describe('another tab', () => {
+    // Two tabs share one localStorage; the browser tells each about the
+    // other's writes with a `storage` event on its own window.
+    function twoTabs() {
+      const storage = memoryStorage()
+      const eventsA = new EventTarget()
+      const a = createStore({ storage, now: NOW, events: eventsA })
+      const b = createStore({ storage, now: NOW, events: new EventTarget() })
+      const tell = (key: string | null = STORAGE_KEY) =>
+        eventsA.dispatchEvent(new StorageEvent('storage', { key }))
+      return { storage, a, b, tell }
+    }
+
+    it('takes in what the other tab saved, and tells its listeners', () => {
+      const { a, b, tell } = twoTabs()
+      const listener = vi.fn()
+      a.subscribe(listener)
+      b.setBudget('Health', 4200)
+      tell()
+      expect(listener).toHaveBeenCalledTimes(1)
+      expect(a.get()).toEqual(b.get())
+    })
+
+    it('saves over neither the other tab’s change nor its own', () => {
+      const { storage, a, b, tell } = twoTabs()
+      b.setBudget('Health', 4200)
+      tell()
+      a.setBudget('Travel', 100)
+      const saved = createStore({ storage, now: NOW }).get().budgets
+      expect(saved).toContainEqual({ category: 'Health', monthlyCents: 4200 })
+      expect(saved).toContainEqual({ category: 'Travel', monthlyCents: 100 })
+    })
+
+    it('ignores other keys, removals and data that does not validate', () => {
+      const { storage, a, tell } = twoTabs()
+      const listener = vi.fn()
+      a.subscribe(listener)
+      const before = a.get()
+      tell('some-other-key')
+      storage.map.set(STORAGE_KEY, '{"v":1,"transactions":"nope"}')
+      tell()
+      storage.map.delete(STORAGE_KEY)
+      tell()
+      tell(null)
+      expect(listener).not.toHaveBeenCalled()
+      expect(a.get()).toBe(before)
+    })
+
+    it('listens to nothing when a storage is passed in without events', () => {
+      const add = vi.spyOn(window, 'addEventListener')
+      try {
+        createStore({ storage: memoryStorage(), now: NOW })
+        expect(add).not.toHaveBeenCalledWith('storage', expect.anything())
+      } finally {
+        add.mockRestore()
+      }
+    })
+  })
 })

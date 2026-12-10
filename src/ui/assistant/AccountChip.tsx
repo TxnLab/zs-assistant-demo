@@ -36,20 +36,35 @@ function useRevealConnect() {
 export function AccountChip() {
   const state = useSessionState()
   const reveal = useRevealConnect()
+  const connectRef = useRef<HTMLButtonElement>(null)
+  // Set by Forget, whose button goes away with the menu: focus goes to the
+  // Connect button that takes its place, not to the page.
+  const forgot = useRef(false)
+
+  useEffect(() => {
+    if (state.account || !forgot.current) return
+    forgot.current = false
+    connectRef.current?.focus()
+  }, [state.account])
 
   if (!state.account) {
     return (
-      <button type="button" className="chip chip--quiet" onClick={reveal}>
+      <button
+        ref={connectRef}
+        type="button"
+        className="chip chip--quiet"
+        onClick={reveal}
+      >
         Connect
       </button>
     )
   }
-  return <AccountMenu />
+  return <AccountMenu onForget={() => (forgot.current = true)} />
 }
 
 type View = 'closed' | 'menu' | 'forget'
 
-function AccountMenu() {
+function AccountMenu({ onForget }: { onForget: () => void }) {
   const session = useSession()
   const { account, balance } = useSessionState()
   const reveal = useRevealConnect()
@@ -164,6 +179,7 @@ function AccountMenu() {
                   className="button button--danger"
                   onClick={() => {
                     setView('closed')
+                    onForget()
                     void session.forget()
                   }}
                 >

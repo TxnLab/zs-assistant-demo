@@ -6,6 +6,21 @@ import remarkGfm from 'remark-gfm'
 import { siteOf } from '../../zs'
 import type { Source } from '../../zs'
 
+/**
+ * `url` when it is an absolute http(s) URL, else null. Anything else that
+ * reaches an `href` (`javascript:`, `data:`, a relative path, the empty
+ * string react-markdown leaves for a URL it refused) is not made a link.
+ */
+export function httpUrl(url: string | null | undefined): string | null {
+  if (!url) return null
+  try {
+    const { protocol } = new URL(url)
+    return protocol === 'http:' || protocol === 'https:' ? url : null
+  } catch {
+    return null
+  }
+}
+
 // `numberSources` writes each citation as a link whose text is the source's
 // number in superscript digits: [³](<url>).
 const SUPERSCRIPT = '⁰¹²³⁴⁵⁶⁷⁸⁹'
@@ -17,42 +32,59 @@ function citationNumber(children: unknown): number | null {
   return Number([...text].map((c) => SUPERSCRIPT.indexOf(c)).join(''))
 }
 
+// Every link leaves the app in a new tab, and gives the page it opens no
+// handle back on this one.
+const OUT = { target: '_blank', rel: 'noopener noreferrer' } as const
+
 function makeComponents(sources: readonly Source[]): Components {
   return {
-    // Only `href` and `title` are taken from the markdown: react-markdown
-    // also passes its syntax node, which must not become an attribute.
+    // Only `href`, `title` and `alt` are taken from the markdown:
+    // react-markdown also passes its syntax node, which must not become an
+    // attribute.
     a({ href, title, children }) {
       const n = citationNumber(children)
-      // Every link leaves the app in a new tab, and gives the page it opens
-      // no handle back on this one.
-      const common = { href, target: '_blank', rel: 'noopener noreferrer' }
-      if (n === null) {
+      const source = n === null ? undefined : sources.find((s) => s.n === n)
+      if (n !== null && source) {
+        // The number, name and title are the source's, so the address must
+        // be too: the model's own URL here could send "Netflix plans"
+        // anywhere.
+        const url = httpUrl(source.url)
+        const label = `Source ${n}: ${source.title}`
         return (
-          <a {...common} title={title}>
-            {children}
-          </a>
+          <sup className="cite">
+            {url ? (
+              <a href={url} {...OUT} aria-label={label} title={source.title}>
+                {n}
+              </a>
+            ) : (
+              <span aria-label={label}>{n}</span>
+            )}
+          </sup>
         )
       }
-      const source = sources.find((s) => s.n === n)
+      const url = httpUrl(href)
+      if (!url) return <>{children}</>
       return (
-        <sup className="cite">
-          <a
-            {...common}
-            aria-label={`Source ${n}${source ? `: ${source.title}` : ''}`}
-            title={source?.title}
-          >
-            {n}
-          </a>
-        </sup>
+        <a href={url} {...OUT} title={title}>
+          {children}
+        </a>
       )
+    },
+    // An image loads the moment it renders, with no click. Its URL is the
+    // model's, and an instruction planted in the data it read could have it
+    // put the user's spending in that URL. Only the words are shown.
+    img({ alt }) {
+      return alt ? <>{alt}</> : null
     },
   }
 }
 
 /**
  * The model's answer as markdown. It is the model's text, and a model can be
- * talked into writing anything: raw HTML is dropped (`skipHtml`), and
- * react-markdown's default URL filter refuses `javascript:` and the like.
+ * talked into writing anything, so nothing in it may reach the network by
+ * itself or run: raw HTML is dropped (`skipHtml`), images are shown as their
+ * alt text, and only http(s) links are links, each opening in a new tab only
+ * when the user clicks it.
  */
 export const AnswerText = memo(function AnswerText({
   text,
@@ -80,17 +112,29 @@ export function SourceList({ sources }: { sources: readonly Source[] }) {
     <div className="sources">
       <p className="sources-title">Sources</p>
       <ol className="sources-list">
-        {sources.map((s) => (
-          <li key={s.n} value={s.n}>
-            <span className="source-n" aria-hidden="true">
-              {s.n}
-            </span>
-            <a href={s.url} target="_blank" rel="noopener noreferrer">
+        {sources.map((s) => {
+          const url = httpUrl(s.url)
+          const body = (
+            <>
               <span className="source-title">{s.title}</span>
               <span className="source-site">{siteOf(s.url)}</span>
-            </a>
-          </li>
-        ))}
+            </>
+          )
+          return (
+            <li key={s.n} value={s.n}>
+              <span className="source-n" aria-hidden="true">
+                {s.n}
+              </span>
+              {url ? (
+                <a href={url} {...OUT}>
+                  {body}
+                </a>
+              ) : (
+                <span>{body}</span>
+              )}
+            </li>
+          )
+        })}
       </ol>
     </div>
   )

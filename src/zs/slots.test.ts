@@ -1,11 +1,14 @@
 import { ZsError } from '@txnlab/zerosignal'
 
 import {
+  DEFAULT_TICKET_LIFE_MS,
+  REFUND_GRACE_MS,
   SETTLE_WAIT_MS,
   TicketSlots,
   delay,
   isPoolFull,
   poolRetryWait,
+  refundHoldUntil,
   slotsFor,
 } from './slots'
 import { deferred } from './testing'
@@ -94,6 +97,52 @@ describe('TicketSlots', () => {
     expect(slots.held).toBe(1)
   })
 
+  it('gives up on two stuck settles at once, so two waiting turns both go', async () => {
+    vi.useFakeTimers()
+    const slots = new TicketSlots(2)
+    ;(await slots.take()).release(new Promise(() => {}))
+    ;(await slots.take()).release(new Promise(() => {}))
+    const a = slots.take()
+    const b = slots.take()
+    await vi.advanceTimersByTimeAsync(SETTLE_WAIT_MS - 1)
+    expect(await isDone(a)).toBe(false)
+    expect(await isDone(b)).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await isDone(a)).toBe(true)
+    expect(await isDone(b)).toBe(true)
+    expect(slots.held).toBe(2)
+  })
+
+  it('wakes every waiter when a stuck slot is given up on, and none takes a slot still held', async () => {
+    vi.useFakeTimers()
+    const slots = new TicketSlots(1)
+    ;(await slots.take()).release(new Promise(() => {}))
+    const a = slots.take()
+    await vi.advanceTimersByTimeAsync(10_000)
+    const b = slots.take()
+    await vi.advanceTimersByTimeAsync(SETTLE_WAIT_MS - 10_000)
+    expect(await isDone(a)).toBe(true)
+    // b saw the stuck slot go, and found a's turn holding the only one. Its
+    // turn is running, so b waits for it however long it takes.
+    await vi.advanceTimersByTimeAsync(10 * SETTLE_WAIT_MS)
+    expect(await isDone(b)).toBe(false)
+    expect(slots.held).toBe(1)
+    ;(await a).release(Promise.resolve())
+    expect(await isDone(b)).toBe(true)
+  })
+
+  it('holds a slot to its refund time, past SETTLE_WAIT_MS, then frees it', async () => {
+    vi.useFakeTimers()
+    const slots = new TicketSlots(1)
+    const until = Date.now() + 8 * 60_000
+    ;(await slots.take()).release(Promise.resolve(), until)
+    const next = slots.take()
+    await vi.advanceTimersByTimeAsync(8 * 60_000 - 1)
+    expect(await isDone(next)).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await isDone(next)).toBe(true)
+  })
+
   it('stops waiting when the signal aborts', async () => {
     const slots = new TicketSlots(1)
     ;(await slots.take()).release(new Promise(() => {}))
@@ -110,6 +159,22 @@ describe('TicketSlots', () => {
     await expect(
       slots.take(AbortSignal.abort(new Error('gone'))),
     ).rejects.toThrow('gone')
+  })
+})
+
+describe('refundHoldUntil', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('is the ticket’s expiry plus the refund grace', () => {
+    const expires = new Date('2026-12-10T12:05:00Z')
+    expect(refundHoldUntil(expires)).toBe(expires.getTime() + REFUND_GRACE_MS)
+  })
+
+  it('assumes a default ticket life from now when the expiry is unknown', () => {
+    vi.useFakeTimers({ now: new Date('2026-12-10T12:00:00Z') })
+    expect(refundHoldUntil(null)).toBe(
+      Date.now() + DEFAULT_TICKET_LIFE_MS + REFUND_GRACE_MS,
+    )
   })
 })
 

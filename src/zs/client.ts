@@ -33,18 +33,24 @@ export const NETWORK: NetworkName = (() => {
 // to choose it. Unset, the SDK opens zerosignal.ai.
 const CONNECT_URL = import.meta.env.VITE_ZS_CONNECT_URL || undefined
 
+export type { ConnectResult }
+
+/** What `openConnect` takes. */
+export interface ConnectOptions {
+  /** The name the window shows the user. */
+  appName: string
+  /** The balance to suggest, in USDC base units. The user decides. */
+  cap?: bigint
+  signal?: AbortSignal
+}
+
 /**
  * Opens the ZeroSignal Connect window, where the user funds an account for
  * this app. Call it straight from a click handler, before anything is awaited
  * there: the window opens inside this call, and a browser blocks a window
  * opened after the click's task has ended.
  */
-export function openConnect(opts: {
-  appName: string
-  /** The balance to suggest, in USDC base units. The user decides. */
-  cap?: bigint
-  signal?: AbortSignal
-}): Promise<ConnectResult> {
+export function openConnect(opts: ConnectOptions): Promise<ConnectResult> {
   return connect({
     ...opts,
     // The window refuses, before any money moves, if it is on another.
@@ -64,7 +70,7 @@ export function toAppAccount(
 /**
  * The most one ticket may set aside, in microUSDC (the node's price, before
  * the protocol fee). A node sets aside the most an answer could cost (all of
- * its output limit, and with web tools on, room for every search's results)
+ * its output limit, and with web search on, room for every search's results)
  * and charges what was used, usually a cent or less. This is a backstop for
  * something wild, such as a runaway conversation or a node priced far above
  * its peers, not a budget: what the account holds is the budget. It is low
@@ -124,40 +130,104 @@ const catalogStorage: StorageAdapter = {
   },
 }
 
+/** Another tab of this browser already runs a Client for the account. */
+export class AccountInUseError extends Error {
+  name = 'AccountInUseError'
+  constructor() {
+    super('The account is in use in another tab')
+  }
+}
+
+// What stopClient releases, per Client.
+const unlocks = new WeakMap<Client, () => void>()
+
+/**
+ * Holds the account for this tab until the returned function is called, or
+ * rejects with AccountInUseError when another tab holds it.
+ *
+ * Two Clients paying from one account each sweep its open tickets, each
+ * reads the other's live ones as nobody's, and both would refund or settle
+ * the same ticket. The SDK refuses a second Client over one journal object
+ * in a page, but other tabs have their own. A Web Lock spans the tabs.
+ */
+function holdAccount(address: string): Promise<() => void> {
+  const locks = globalThis.navigator?.locks
+  // Every current browser has Web Locks. Without them, a second tab is not
+  // caught: the app goes on, as it did before tabs were checked.
+  if (!locks) return Promise.resolve(() => {})
+  return new Promise((resolve, reject) => {
+    let unlock!: () => void
+    const held = new Promise<void>((r) => (unlock = r))
+    locks
+      .request(
+        `zs-assistant-demo:account:${address}`,
+        { ifAvailable: true },
+        (lock) => {
+          if (!lock) return reject(new AccountInUseError())
+          resolve(unlock)
+          // The lock is held until this settles.
+          return held
+        },
+      )
+      .catch(reject)
+  })
+}
+
 /**
  * A Client that pays from `account`. It reads the escrow's settings from
- * the network, so it fails when the network can't be reached.
+ * the network, so it fails when the network can't be reached. Rejects with
+ * AccountInUseError when another tab runs one for the account. Stop it with
+ * `stopClient`, which frees the account for another tab.
  */
-export function startClient(
+export async function startClient(
   account: AppAccount,
   signal?: AbortSignal,
 ): Promise<Client> {
-  return Client.create(
-    {
-      // Signs as the app account. The key never leaves this page.
-      signer: connectSigner(account.seed),
-      network: { network: account.network },
-      // The account's pool is funded for two tickets. Without this the
-      // Client would try to fund more from an account that holds only a fee
-      // float.
-      ...CONNECT_CLIENT_CONFIG,
-      spendGuard: ticketSpendGuard,
-      storage: catalogStorage,
-      stores: { journal: localStorageJournal() },
-    },
-    signal,
-  )
+  const unlock = await holdAccount(account.address)
+  try {
+    const client = await Client.create(
+      {
+        // Signs as the app account. The key never leaves this page.
+        signer: connectSigner(account.seed),
+        network: { network: account.network },
+        // The account's pool is funded for two tickets. Without this the
+        // Client would try to fund more from an account that holds only a
+        // fee float.
+        ...CONNECT_CLIENT_CONFIG,
+        spendGuard: ticketSpendGuard,
+        storage: catalogStorage,
+        stores: { journal: localStorageJournal() },
+      },
+      signal,
+    )
+    unlocks.set(client, unlock)
+    return client
+  } catch (err) {
+    unlock()
+    throw err
+  }
 }
 
 /** How long `stopClient` waits for payments still being sent. */
 const STOP_WAIT_MS = 15_000
 
 /**
- * Stops `client` once its payments are sent. Stop any answer in flight
- * first. A payment still unsent after the wait is left to the journal: the
- * next Client finishes it.
+ * Stops `client` once the payments it is sending are sent, and frees the
+ * account for another tab.
+ *
+ * It waits only for payments already under way. An answer still running, or
+ * one just stopped (after a Stop the SDK reads on for up to 10 s for the
+ * node's receipt, which the payment needs), has not started its payment yet:
+ * await `chat.idle()` first. A payment still unsent after the wait, or a
+ * ticket closed before its receipt was read, is left to the journal: the next
+ * Client finishes it, refunding a ticket with no receipt once it expires.
  */
 export async function stopClient(client: Client): Promise<void> {
-  await client.waitSettles(AbortSignal.timeout(STOP_WAIT_MS)).catch(() => {})
-  await client.close()
+  try {
+    await client.waitSettles(AbortSignal.timeout(STOP_WAIT_MS)).catch(() => {})
+    await client.close()
+  } finally {
+    unlocks.get(client)?.()
+    unlocks.delete(client)
+  }
 }

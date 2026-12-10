@@ -1,6 +1,6 @@
 import { ZsError } from '@txnlab/zerosignal'
 
-import { POOL_RETRIES } from './slots'
+import { POOL_RETRIES, REFUND_GRACE_MS } from './slots'
 import {
   MODEL,
   call,
@@ -13,11 +13,14 @@ import {
   poolFull,
   reasoning,
   receipt,
+  reserved,
+  settleSent,
   text,
   usage,
   webStatus,
 } from './testing'
-import { type ChatMessage, ask, historyEntry, responsesInput } from './turn'
+import { ask, historyEntry, responsesInput } from './turn'
+import type { ChatMessage } from './types'
 
 const messages: ChatMessage[] = [
   { role: 'system', content: 'Be brief.' },
@@ -125,17 +128,14 @@ describe('ask', () => {
     expect(request.admitNode).toBeTypeOf('function')
   })
 
-  it('attaches the web tools only when asked', async () => {
+  it('attaches web search, and never the page read, only when asked', async () => {
     const { client, sent } = fakeClient([paidAnswer('a'), paidAnswer('b')])
     await ask(client, { model: MODEL, messages })
     await ask(client, { model: MODEL, messages, web: true })
     // No tools at all: no tools key, and no tool_choice either.
     expect(sent[0].body.tools).toBeUndefined()
     expect(sent[0].body.tool_choice).toBeUndefined()
-    expect(sent[1].body.tools).toEqual([
-      { type: 'zs_web_search' },
-      { type: 'zs_web_read' },
-    ])
+    expect(sent[1].body.tools).toEqual([{ type: 'zs_web_search' }])
   })
 
   it('reports web activity, replacing a call’s news by its id', async () => {
@@ -146,10 +146,10 @@ describe('ask', () => {
             query: 'cpi  news',
           }),
           webStatus('w1', 'zs_web_search', 'completed', { query: 'cpi  news' }),
-          webStatus('w2', 'zs_web_read', 'completed', {
+          webStatus('w2', 'zs_web_search', 'in_progress', null),
+          webStatus('w3', 'zs_web_read', 'completed', {
             url: 'https://bls.gov/cpi',
           }),
-          webStatus('w3', 'zs_web_read', 'completed', { url: 'javascript:x' }),
           done(),
         ],
       },
@@ -171,11 +171,12 @@ describe('ask', () => {
       {
         id: 'w2',
         kind: 'web',
-        state: 'done',
-        label: 'Read bls.gov',
-        url: 'https://bls.gov/cpi',
+        state: 'running',
+        label: 'Searching the web',
       },
-      { id: 'w3', kind: 'web', state: 'done', label: 'Could not read a page' },
+      // A tool this app never offers is named, and nothing it carries is
+      // linked.
+      { id: 'w3', kind: 'web', state: 'done', label: 'Ran zs_web_read' },
     ])
     expect(seen).toContain(1)
   })
@@ -273,6 +274,19 @@ describe('ask', () => {
       const unpaid = await ask(client, { model: MODEL, messages })
       expect(unpaid.cost).toBe(0)
       expect(unpaid.error).toBe(refused)
+    })
+
+    it('is unknown for a paid error that came without payment.committed', async () => {
+      const broke = new ZsError({
+        kind: 'operator_fault',
+        code: 'node_fault',
+        message: '',
+        paid: true,
+      })
+      const { client } = fakeClient([{ error: broke }])
+      const answer = await ask(client, { model: MODEL, messages })
+      expect(answer.cost).toBeNull()
+      expect(answer.error).toBe(broke)
     })
 
     it('is unknown when the receipt fails its check', async () => {
@@ -433,6 +447,106 @@ describe('ask', () => {
       await ask(client, { model: MODEL, messages })
       expect((await ask(client, { model: MODEL, messages })).text).toBe('3')
       expect(sent).toHaveLength(3)
+    })
+
+    describe('a paid turn with no receipt', () => {
+      const broke = () =>
+        new ZsError({
+          kind: 'interrupted',
+          code: 'stream_interrupted',
+          message: '',
+          paid: true,
+        })
+
+      it('holds its slot until its ticket can have been refunded', async () => {
+        vi.useFakeTimers({ now: new Date('2026-12-10T12:00:00Z') })
+        const expires = new Date('2026-12-10T12:05:00Z')
+        const { client, sent } = fakeClient(
+          [
+            {
+              events: [reserved(expires), committed(), text('half')],
+              error: broke(),
+            },
+            paidAnswer('next'),
+          ],
+          1,
+        )
+        const first = await ask(client, { model: MODEL, messages })
+        expect(first.cost).toBeNull()
+        const statuses: string[] = []
+        const next = ask(client, {
+          model: MODEL,
+          messages,
+          onProgress: (p) => statuses.push(p.status),
+        })
+        // Past the 30 s a stuck settle is given up after: there is no settle.
+        const holdMs = expires.getTime() + REFUND_GRACE_MS - Date.now()
+        await vi.advanceTimersByTimeAsync(holdMs - 1)
+        expect(sent).toHaveLength(1)
+        expect(statuses).toEqual(['settling'])
+        await vi.advanceTimersByTimeAsync(1)
+        expect((await next).text).toBe('next')
+        expect(sent).toHaveLength(2)
+      })
+
+      it('holds it the same when the error alone says it paid', async () => {
+        vi.useFakeTimers({ now: new Date('2026-12-10T12:00:00Z') })
+        const expires = new Date('2026-12-10T12:05:00Z')
+        const { client, sent } = fakeClient(
+          [{ events: [reserved(expires)], error: broke() }, paidAnswer('n')],
+          1,
+        )
+        await ask(client, { model: MODEL, messages })
+        const next = ask(client, { model: MODEL, messages })
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + REFUND_GRACE_MS - 1)
+        expect(sent).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(1)
+        expect((await next).text).toBe('n')
+      })
+
+      it('does not hold it once a settle was sent, or for a turn that never paid', async () => {
+        const refused = new ZsError({
+          kind: 'no_route',
+          code: 'no_operator',
+          message: '',
+        })
+        const { client, sent } = fakeClient(
+          [
+            {
+              events: [reserved(new Date()), committed(), settleSent()],
+              error: broke(),
+            },
+            { error: refused },
+            paidAnswer('third'),
+          ],
+          1,
+        )
+        await ask(client, { model: MODEL, messages })
+        await ask(client, { model: MODEL, messages })
+        expect((await ask(client, { model: MODEL, messages })).text).toBe(
+          'third',
+        )
+        expect(sent).toHaveLength(3)
+      })
+
+      it('does not hold it for a pool-full open, which arrives paid after payment.committed', async () => {
+        vi.useFakeTimers()
+        const { client, sent } = fakeClient(
+          [
+            {
+              events: [reserved(new Date(Date.now() + 300_000)), committed()],
+              error: poolFull(2000),
+            },
+            paidAnswer('ok'),
+          ],
+          1,
+        )
+        const pending = ask(client, { model: MODEL, messages })
+        await vi.advanceTimersByTimeAsync(2000)
+        const answer = await pending
+        expect(sent).toHaveLength(2)
+        expect(answer.text).toBe('ok')
+      })
     })
 
     it('returns the abort, unsent, when stopped while waiting for a slot', async () => {

@@ -19,6 +19,9 @@ export {
   withoutCitations,
 } from './citations'
 export {
+  AccountInUseError,
+  type ConnectOptions,
+  type ConnectResult,
   MAX_TICKET_MICRO_USDC,
   NETWORK,
   openConnect,
@@ -44,6 +47,7 @@ export {
 } from './models'
 export {
   POOL_RETRIES,
+  REFUND_GRACE_MS,
   SETTLE_WAIT_MS,
   type Slot,
   TicketSlots,
@@ -60,17 +64,15 @@ export {
   type ToolLoopOptions,
   askWithTools,
 } from './tool-loop'
-export {
-  type Activity,
-  type Answer,
-  type AskOptions,
-  type ChatMessage,
-  type Status,
-  type Tokens,
-  type Tool,
-  type ToolCall,
-  type TurnProgress,
-  ask,
-  historyEntry,
-  responsesInput,
-} from './turn'
+export { ask, historyEntry, responsesInput } from './turn'
+export type {
+  Activity,
+  Answer,
+  AskOptions,
+  ChatMessage,
+  Status,
+  Tokens,
+  Tool,
+  ToolCall,
+  TurnProgress,
+} from './types'

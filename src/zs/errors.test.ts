@@ -1,5 +1,6 @@
 import { ProviderError, ZsError, type ZsErrorInit } from '@txnlab/zerosignal'
 
+import { AccountInUseError } from './client'
 import { errorLine } from './errors'
 
 const zs = (init: Partial<ZsErrorInit> & Pick<ZsErrorInit, 'kind'>) =>
@@ -12,16 +13,25 @@ describe('errorLine', () => {
     )
   })
 
-  it('says the slots are busy settling for mbr_pool_exhausted', () => {
-    expect(errorLine(zs({ kind: 'busy', code: 'mbr_pool_exhausted' }))).toMatch(
-      /still being paid for/,
-    )
+  it('says earlier payments are still being settled for mbr_pool_exhausted, without promising seconds', () => {
+    const line = errorLine(zs({ kind: 'busy', code: 'mbr_pool_exhausted' }))
+    expect(line).toMatch(/still being settled or returned/)
+    expect(line).toMatch(/a few minutes/)
+    expect(line).not.toMatch(/seconds/)
   })
 
-  it('names the per-answer cap for spend_cap', () => {
-    expect(
-      errorLine(zs({ kind: 'spend_cap', code: 'spend_cap_exceeded' })),
-    ).toMatch(/\$0\.25/)
+  it('names the per-answer cap for spend_cap, and the free refusal too', () => {
+    const line = errorLine(
+      zs({ kind: 'spend_cap', code: 'spend_cap_exceeded' }),
+    )
+    expect(line).toMatch(/\$0\.25/)
+    expect(line).toMatch(/never free/)
+  })
+
+  it('says the assistant is open in another tab', () => {
+    expect(errorLine(new AccountInUseError())).toBe(
+      'The assistant is open in another tab of this browser. Close that tab, or use the assistant there.',
+    )
   })
 
   it('suggests a new chat when the conversation is too long', () => {

@@ -16,7 +16,10 @@ const DECLINED =
 
 function build(store = createStore({ storage: undefined, now: () => NOW })) {
   const approvals = createApprovals()
-  const changes: { transactionIds?: string[]; category?: Category }[] = []
+  const changes: {
+    transactionIds?: string[]
+    categories?: (Category | 'uncategorised')[]
+  }[] = []
   const tools = spendingTools({
     store,
     approvals,
@@ -430,7 +433,7 @@ describe('spending_summary', () => {
     const out = await run('spending_summary', { group_by: 'merchant' })
     expect(body(out)).toHaveLength(31)
     expect(body(out)[30]).toBe(
-      '55 more merchants not shown, $3,937.73 in all. Use search_transactions to look at one.',
+      '55 more groups not shown, $3,937.73 in all. Narrow the dates or filters to see them.',
     )
   })
 
@@ -447,13 +450,13 @@ describe('spending_summary', () => {
       group_by: 'merchant',
     })
     expect(body(thirty)).toHaveLength(30)
-    expect(thirty).not.toContain('more merchant')
+    expect(thirty).not.toContain('more group')
     const thirtyOne = await make(31).run('spending_summary', {
       group_by: 'merchant',
     })
     expect(body(thirtyOne)).toHaveLength(31)
     expect(body(thirtyOne)[30]).toMatch(
-      /^1 more merchant not shown, \$1\.00 in all/,
+      /^1 more group not shown, \$1\.00 in all/,
     )
   })
 
@@ -593,8 +596,12 @@ describe('set_category', () => {
         store.get().transactions.find((x) => x.id === t.id)!.category,
       ).toBe('Dining')
     }
+    // Dining gained them and uncategorised lost them: both totals moved.
     expect(changes).toEqual([
-      { transactionIds: rows.map((t) => t.id), category: 'Dining' },
+      {
+        transactionIds: rows.map((t) => t.id),
+        categories: ['Dining', 'uncategorised'],
+      },
     ])
     expect(approvals.get()).toEqual([])
   })
@@ -662,8 +669,10 @@ describe('set_category', () => {
     expect(
       store.get().transactions.find((t) => t.id === dining[0].id)!.category,
     ).toBeNull()
-    expect(changes[0].transactionIds).toEqual(dining.map((t) => t.id))
-    expect(changes[0]).not.toHaveProperty('category')
+    expect(changes[0]).toEqual({
+      transactionIds: dining.map((t) => t.id),
+      categories: ['uncategorised', 'Dining'],
+    })
   })
 
   it('reports unknown ids by id, and proposes only the real ones', async () => {
@@ -754,32 +763,63 @@ describe('set_category', () => {
     ).toBe('Nothing to change: that transaction is already uncategorised.')
   })
 
-  it('counts only what changed when the user filed some while the card was open', async () => {
-    const { store, changes, tool, decide } = build()
-    const [a, b] = unfiled(store, 2)
-    const result = tool('set_category').run({
-      transaction_ids: [a.id, b.id],
-      category: 'Groceries',
+  describe('applies the approval only to rows still as the card showed them', () => {
+    it('leaves alone a row the user filed while the card was open', async () => {
+      const { store, changes, tool, decide } = build()
+      const [a, b] = unfiled(store, 2)
+      const result = tool('set_category').run({
+        transaction_ids: [a.id, b.id],
+        category: 'Groceries',
+      })
+      store.setCategory([a.id], 'Groceries')
+      decide(true)
+      expect(await result).toBe(
+        'Done: 1 transaction filed under Groceries. 1 transaction changed since you asked and was left alone.',
+      )
+      expect(changes).toEqual([
+        { transactionIds: [b.id], categories: ['Groceries', 'uncategorised'] },
+      ])
     })
-    store.setCategory([a.id], 'Groceries')
-    decide(true)
-    expect(await result).toBe('Done: 1 transaction filed under Groceries.')
-    expect(changes).toEqual([{ transactionIds: [b.id], category: 'Groceries' }])
-  })
 
-  it('says so, and reports no change, when the user filed all of them meanwhile', async () => {
-    const { store, changes, tool, decide } = build()
-    const [a] = unfiled(store, 1)
-    const result = tool('set_category').run({
-      transaction_ids: [a.id],
-      category: 'Groceries',
+    it('leaves alone a row the user filed elsewhere while the card was open', async () => {
+      const { store, changes, tool, decide } = build()
+      const [a] = unfiled(store, 1)
+      const result = tool('set_category').run({
+        transaction_ids: [a.id],
+        category: 'Groceries',
+      })
+      store.setCategory([a.id], 'Shopping')
+      decide(true)
+      expect(await result).toBe(
+        'Nothing changed: 1 transaction changed since you asked and was left alone.',
+      )
+      expect(
+        store.get().transactions.find((t) => t.id === a.id)!.category,
+      ).toBe('Shopping')
+      expect(changes).toEqual([])
     })
-    store.setCategory([a.id], 'Groceries')
-    decide(true)
-    expect(await result).toBe(
-      'Nothing needed changing: the user had already filed these.',
-    )
-    expect(changes).toEqual([])
+
+    it('files nothing when the data was reset while the card was open, and the ids name other rows', async () => {
+      const mine = ['t0001', 't0002'].map((id) =>
+        row('MY OWN SHOP', { id, category: null, amountCents: 4242 }),
+      )
+      const { store, changes, tool, decide } = build(storeWith(mine))
+      const result = tool('set_category').run({
+        transaction_ids: ['t0001', 't0002'],
+        category: 'Travel',
+      })
+      store.reset()
+      const afterReset = store.get()
+      expect(
+        afterReset.transactions.find((t) => t.id === 't0001'),
+      ).toBeDefined()
+      decide(true)
+      expect(await result).toBe(
+        'Nothing changed: 2 transactions changed since you asked and were left alone.',
+      )
+      expect(store.get()).toBe(afterReset)
+      expect(changes).toEqual([])
+    })
   })
 
   it('counts a repeated id once', async () => {
@@ -873,7 +913,36 @@ describe('set_budget', () => {
     expect(
       store.get().budgets.find((b) => b.category === 'Dining')!.monthlyCents,
     ).toBe(30000)
-    expect(changes).toEqual([{ category: 'Dining' }])
+    expect(changes).toEqual([{ categories: ['Dining'] }])
+  })
+
+  it('applies nothing when the budget was changed by hand while the card was open', async () => {
+    const { store, changes, tool, decide } = build()
+    const result = tool('set_budget').run({
+      category: 'Dining',
+      monthly_amount: 300,
+    })
+    store.setBudget('Dining', 25000)
+    decide(true)
+    expect(await result).toBe(
+      'Nothing changed: the Dining budget was changed to $250.00 while the user was deciding.',
+    )
+    expect(
+      store.get().budgets.find((b) => b.category === 'Dining')!.monthlyCents,
+    ).toBe(25000)
+    expect(changes).toEqual([])
+  })
+
+  it('applies nothing when the budget was removed by hand while the card was open', async () => {
+    const { store, tool, decide } = build()
+    const result = tool('set_budget').run({
+      category: 'Dining',
+      monthly_amount: 300,
+    })
+    store.setBudget('Dining', null)
+    decide(true)
+    expect(await result).toMatch(/changed to none while the user was deciding/)
+    expect(store.get().budgets.some((b) => b.category === 'Dining')).toBe(false)
   })
 
   it('sets a budget for a category that has none', async () => {
@@ -988,6 +1057,9 @@ describe('set_budget', () => {
       [1.005, /more than 2 decimal places/],
       [0.001, /more than 2 decimal places/],
       [0.1 + 0.2 + 0.001, /more than 2 decimal places/],
+      // Off by a hundredth and a thousandth of a cent: past float noise.
+      [29.9901, /more than 2 decimal places/],
+      [29.99001, /more than 2 decimal places/],
       [-0.01, /can't be negative/],
       [-300, /can't be negative/],
       [1_000_000.01, /can't be more than \$1,000,000/],
@@ -1036,9 +1108,9 @@ describe('labels', () => {
   const label = (name: string, args: Record<string, unknown>) =>
     tool(name).label(args)
 
-  it('says what each tool is doing, in plain words', () => {
+  it('says what each tool is doing, in sentence case', () => {
     expect(label('search_transactions', { text: 'coffee' })).toBe(
-      'transactions matching “coffee”',
+      'Transactions matching “coffee”',
     )
     expect(
       label('spending_summary', {
@@ -1046,105 +1118,102 @@ describe('labels', () => {
         from: '2026-11-01',
         to: '2026-11-30',
       }),
-    ).toBe('spending by category, Nov 2026')
+    ).toBe('Spending by category, Nov 1 to Nov 30')
     expect(
       label('set_category', {
         transaction_ids: Array.from({ length: 12 }, (_, i) => `t${i}`),
         category: 'Dining',
       }),
-    ).toBe('file 12 transactions under Dining')
+    ).toBe('File 12 transactions under Dining')
     expect(
       label('set_budget', { category: 'Dining', monthly_amount: 300 }),
-    ).toBe('set the Dining budget to $300')
+    ).toBe('Set the Dining budget to $300')
   })
 
   it('names the other cases too', () => {
-    expect(label('search_transactions', {})).toBe('transactions')
+    expect(label('search_transactions', {})).toBe('Transactions')
     expect(label('search_transactions', { category: 'dining' })).toBe(
       'Dining transactions',
     )
-    expect(label('find_duplicate_charges', {})).toBe('duplicate charges')
+    expect(label('search_transactions', { category: 'uncategorised' })).toBe(
+      'Uncategorised transactions',
+    )
+    expect(label('find_duplicate_charges', {})).toBe('Duplicate charges')
     expect(label('find_duplicate_charges', { from: '2026-11-03' })).toBe(
-      'duplicate charges, since Nov 3',
+      'Duplicate charges, since Nov 3',
     )
     expect(label('find_duplicate_charges', { to: '2026-11-03' })).toBe(
-      'duplicate charges, up to Nov 3',
+      'Duplicate charges, up to Nov 3',
     )
     expect(label('spending_summary', { group_by: 'merchant' })).toBe(
-      'spending by merchant',
+      'Spending by merchant',
     )
     expect(
       label('set_category', { transaction_ids: ['a'], category: 'Other' }),
-    ).toBe('file 1 transaction under Other')
+    ).toBe('File 1 transaction under Other')
     expect(
       label('set_category', {
-        transaction_ids: ['a', 'b'],
+        transaction_ids: ['a', 'b', ' a '],
         category: 'uncategorised',
       }),
-    ).toBe('un-file 2 transactions')
+    ).toBe('Un-file 2 transactions')
     expect(
       label('set_budget', { category: 'Dining', monthly_amount: 29.99 }),
-    ).toBe('set the Dining budget to $29.99')
+    ).toBe('Set the Dining budget to $29.99')
     expect(
       label('set_budget', { category: 'Dining', monthly_amount: null }),
-    ).toBe('remove the Dining budget')
-  })
-
-  it('calls a whole month by its name, and anything else a range', () => {
-    const month = (from: string, to: string) =>
-      label('spending_summary', { group_by: 'month', from, to })
-    expect(month('2026-02-01', '2026-02-28')).toBe(
-      'spending by month, Feb 2026',
-    )
-    expect(month('2026-02-01', '2026-02-27')).toBe(
-      'spending by month, Feb 1 to Feb 27',
-    )
-    expect(month('2026-02-02', '2026-02-28')).toBe(
-      'spending by month, Feb 2 to Feb 28',
-    )
-    expect(month('2028-02-01', '2028-02-29')).toBe(
-      'spending by month, Feb 2028',
-    )
-    expect(month('2026-11-01', '2026-12-31')).toBe(
-      'spending by month, Nov 1 to Dec 31',
-    )
+    ).toBe('Remove the Dining budget')
   })
 
   it('keeps a long search text short and on one line', () => {
     const out = label('search_transactions', {
       text: `  many\n\nwords ${'x'.repeat(100)}`,
     })
-    expect(out.startsWith('transactions matching “many words xxx')).toBe(true)
+    expect(out.startsWith('Transactions matching “many words xxx')).toBe(true)
     expect(out).toContain('…”')
     expect(out).not.toContain('\n')
   })
 
-  it('copes with arguments of any shape, since it runs before they are checked', () => {
+  it('falls back to a plain label when the arguments are bad, since it runs before they are checked', () => {
+    const fallback = {
+      search_transactions: 'Transactions',
+      spending_summary: 'Spending',
+      find_duplicate_charges: 'Duplicate charges',
+      set_category: 'File transactions',
+      set_budget: 'Change a budget',
+    }
+    // Bad for every tool.
+    const hopeless = { text: 5, category: {}, from: [], to: 3, group_by: 7 }
+    for (const [name, plain] of Object.entries(fallback)) {
+      expect(label(name, hopeless)).toBe(plain)
+    }
     for (const args of [
-      {},
-      { text: 5, category: {}, from: [], to: 3, group_by: null },
       { transaction_ids: 'x', category: 5 },
-      { category: 'Dining', monthly_amount: 'lots' },
       { category: 'Dining', monthly_amount: 1e99 },
+      { category: 'Dining', monthly_amount: 19.999 },
       { category: 'Pets', monthly_amount: 5 },
     ]) {
-      for (const t of [
-        'search_transactions',
-        'spending_summary',
-        'find_duplicate_charges',
-        'set_category',
-        'set_budget',
-      ]) {
-        expect(typeof label(t, args)).toBe('string')
+      for (const name of Object.keys(fallback)) {
+        expect(typeof label(name, args)).toBe('string')
       }
     }
     expect(
+      label('set_budget', { category: 'Dining', monthly_amount: 19.999 }),
+    ).toBe('Change a budget')
+    expect(
       label('set_budget', { category: 'Dining', monthly_amount: 'lots' }),
-    ).toBe('change the Dining budget')
-    expect(label('set_budget', { category: 'Pets' })).toBe('change a budget')
+    ).toBe('Change a budget')
+    expect(label('set_budget', { category: 'Pets' })).toBe('Change a budget')
     expect(label('set_category', { transaction_ids: 'x' })).toBe(
-      'file transactions',
+      'File transactions',
     )
+    expect(
+      label('spending_summary', {
+        group_by: 'month',
+        from: '2026-11-09',
+        to: '2026-11-01',
+      }),
+    ).toBe('Spending')
   })
 
   it('has no fences or ids in it', () => {

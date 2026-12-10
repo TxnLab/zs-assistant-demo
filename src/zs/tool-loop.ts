@@ -6,16 +6,16 @@
 import type { Client } from '@txnlab/zerosignal'
 
 import { type Citation, withoutCitations } from './citations'
-import {
-  type Activity,
-  type AskOptions,
-  type ChatMessage,
-  type Status,
-  type Tokens,
-  type Tool,
-  type ToolCall,
-  ask,
-} from './turn'
+import { ask } from './turn'
+import type {
+  Activity,
+  AskOptions,
+  ChatMessage,
+  Status,
+  Tokens,
+  Tool,
+  ToolCall,
+} from './types'
 
 /**
  * Rounds of lookups before the model must answer. Generous, since each round
@@ -32,7 +32,7 @@ export interface Progress {
   status: Status
   /** The answer so far, every round's text, citations linked. */
   text: string
-  /** Every lookup so far, in order: the app's tools and the node's web tools. */
+  /** Every lookup so far, in order: the app's tools and the node's web searches. */
   activity: readonly Activity[]
 }
 
@@ -155,8 +155,19 @@ export async function askWithTools(
   let cost: number | null = 0
   let tokens: Tokens | null = null
 
-  const show = (status: Status, text: string, web: readonly Activity[] = []) =>
-    onProgress?.({ status, text, activity: [...activity, ...web] })
+  const show = (
+    status: Status,
+    text: string,
+    web: readonly Activity[] = [],
+  ) => {
+    // The listener is the UI's: its failure must not end the answer, which
+    // may have paid turns still to read and tools still to answer.
+    try {
+      onProgress?.({ status, text, activity: [...activity, ...web] })
+    } catch (err) {
+      console.error('onProgress threw:', err)
+    }
+  }
 
   for (let round = 0; ; round++) {
     const last = round === MAX_ROUNDS
@@ -164,7 +175,7 @@ export async function askWithTools(
       ...opts,
       messages,
       tools,
-      // The model can't search when it must answer now, and web tools add
+      // The model can't search when it must answer now, and web search adds
       // to what a turn sets aside.
       web: opts.web && !last,
       toolChoice: last ? 'none' : 'auto',
@@ -209,6 +220,9 @@ export async function askWithTools(
     for (const [n, call] of answer.toolCalls.entries()) {
       const content = await runCall(call, n)
       messages.push({ role: 'tool', tool_call_id: call.id, content })
+      // Before the next call, not only before the next turn: a Stop during
+      // one tool must not start another, which may ask the user to approve
+      // a change.
       if (signal?.aborted) return finish('stopped', signal.reason)
     }
   }

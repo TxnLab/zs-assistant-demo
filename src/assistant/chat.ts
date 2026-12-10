@@ -62,6 +62,13 @@ export interface Chat {
   stop(): void
   /** Stops, then empties the conversation. */
   clear(): void
+  /**
+   * Resolves once no answer is running and the payments of every answer this
+   * chat started have been sent, the stopped and cleared ones included.
+   * Await it before `stopClient`: an answer just stopped is still reading
+   * for its receipt, which its payment needs. Never rejects.
+   */
+  idle(): Promise<void>
 }
 
 export interface ChatDeps {
@@ -120,6 +127,8 @@ export function createChat(deps: ChatDeps): Chat {
   // The answer under way. A callback from any other (one that `clear` ended)
   // must not write into the conversation that replaced it.
   let current: Running | null = null
+  // Every answer not yet idle: still running, or its payments not yet sent.
+  const working = new Set<Promise<void>>()
 
   function setState(next: ChatState): void {
     state = next
@@ -143,6 +152,7 @@ export function createChat(deps: ChatDeps): Chat {
     })
   }
 
+  /** Resolves once the answer has ended and its payments are sent. */
   async function run(question: string, me: Running): Promise<void> {
     let answer: ToolAnswer
     try {
@@ -167,25 +177,32 @@ export function createChat(deps: ChatDeps): Chat {
       })
     } catch (err) {
       // `ask` does not throw, but a turn left running would lock the box.
-      if (current !== me) return
-      finish(me.turnId, {
-        text: '',
-        sources: [],
-        activity: [],
-        costMicroUsdc: 0,
-        tokens: null,
-        ended: 'failed',
-        truncated: false,
-        empty: false,
-        problem: errorLine(err),
-      })
+      // Whether it paid is unknown, so the cost is too, and the balance is
+      // worth reading again.
+      if (current === me) {
+        finish(me.turnId, {
+          text: '',
+          sources: [],
+          activity: [],
+          costMicroUsdc: null,
+          tokens: null,
+          ended: 'failed',
+          truncated: false,
+          empty: false,
+          problem: errorLine(err),
+        })
+      }
+      deps.onSettled?.()
       return
     }
 
     // The payment goes out whether or not anyone is still watching.
-    void answer.settled.then(() => deps.onSettled?.())
-    if (current !== me) return
+    const paid = answer.settled.then(() => deps.onSettled?.())
+    if (current === me) showAnswer(question, me, answer)
+    await paid
+  }
 
+  function showAnswer(question: string, me: Running, answer: ToolAnswer) {
     const reply = historyEntry(answer)
     if (reply) {
       // A question with no answer text stays out: the next request would
@@ -230,7 +247,11 @@ export function createChat(deps: ChatDeps): Chat {
       const me = { controller: new AbortController(), turnId: turn.id }
       current = me
       setState({ turns: [...state.turns, turn], busy: true })
-      void run(text, me)
+      const work = run(text, me).catch((err) => {
+        console.error('The chat failed to finish an answer:', err)
+      })
+      working.add(work)
+      void work.then(() => working.delete(work))
     },
     stop() {
       current?.controller.abort()
@@ -240,6 +261,10 @@ export function createChat(deps: ChatDeps): Chat {
       current = null
       history = []
       setState({ turns: [], busy: false })
+    },
+    async idle() {
+      // An answer may start while this waits: it is waited for too.
+      while (working.size > 0) await Promise.all(working)
     },
   }
 }

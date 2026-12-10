@@ -421,8 +421,9 @@ describe('the answer', () => {
     })
   })
 
-  it('finishes with a line if the ask itself throws', async () => {
-    const s = setup()
+  it('finishes with a line if the ask itself throws, its cost unknown', async () => {
+    const onSettled = vi.fn()
+    const s = setup({ onSettled })
     s.ask.mockRejectedValueOnce(new Error('boom'))
     s.chat.send('q')
     await s.settledChat()
@@ -430,6 +431,10 @@ describe('the answer', () => {
     expect(turn.running).toBe(false)
     expect(turn.result?.ended).toBe('failed')
     expect(turn.result?.problem).toMatch(/Something went wrong/)
+    // It may have paid: the cost is unknown, not nothing, and the balance is
+    // worth reading again.
+    expect(turn.result?.costMicroUsdc).toBeNull()
+    expect(onSettled).toHaveBeenCalledTimes(1)
   })
 
   it('finishes with a line, and is not stuck busy, if the context cannot be built', async () => {
@@ -639,6 +644,81 @@ describe('onSettled', () => {
       answer({ text: '', ended: 'failed', error: new Error('x') }),
     )
     await vi.waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+  })
+})
+
+describe('idle', () => {
+  /** Whether `p` has settled, after pending callbacks run. */
+  async function isDone(p: Promise<unknown>): Promise<boolean> {
+    let done = false
+    void p.then(() => (done = true))
+    for (let i = 0; i < 10; i++) await Promise.resolve()
+    return done
+  }
+
+  it('resolves at once when nothing was asked', async () => {
+    expect(await isDone(setup().chat.idle())).toBe(true)
+  })
+
+  it('waits for the running answer, then for its payments', async () => {
+    const held = deferred<ToolAnswer>()
+    const settled = deferred<void>()
+    const s = setup()
+    s.ask.mockImplementationOnce(() => held.promise)
+    s.chat.send('q')
+    const idle = s.chat.idle()
+    expect(await isDone(idle)).toBe(false)
+    held.resolve(answer({ settled: settled.promise }))
+    await s.settledChat()
+    expect(await isDone(idle)).toBe(false)
+    settled.resolve()
+    expect(await isDone(idle)).toBe(true)
+  })
+
+  it('waits for a cleared answer to end and pay, which clear does not', async () => {
+    const held = deferred<ToolAnswer>()
+    const settled = deferred<void>()
+    const s = setup()
+    s.ask.mockImplementationOnce(() => held.promise)
+    s.chat.send('q')
+    s.chat.clear()
+    const idle = s.chat.idle()
+    expect(await isDone(idle)).toBe(false)
+    // After the abort the answer still reads for its receipt, then pays.
+    held.resolve(answer({ ended: 'stopped', settled: settled.promise }))
+    expect(await isDone(idle)).toBe(false)
+    settled.resolve()
+    expect(await isDone(idle)).toBe(true)
+  })
+
+  it('waits for an answer that starts while it waits', async () => {
+    const firstPaid = deferred<void>()
+    const second = deferred<ToolAnswer>()
+    const s = setup()
+    s.ask.mockResolvedValueOnce(answer({ settled: firstPaid.promise }))
+    s.ask.mockImplementationOnce(() => second.promise)
+    s.chat.send('one')
+    const idle = s.chat.idle()
+    await s.settledChat()
+    s.chat.send('two')
+    firstPaid.resolve()
+    expect(await isDone(idle)).toBe(false)
+    second.resolve(answer())
+    expect(await isDone(idle)).toBe(true)
+  })
+
+  it('never rejects, when the ask throws or onSettled does', async () => {
+    const s = setup({
+      onSettled: () => {
+        throw new Error('balance read failed')
+      },
+    })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    s.ask.mockRejectedValueOnce(new Error('boom'))
+    s.chat.send('q1')
+    await expect(s.chat.idle()).resolves.toBeUndefined()
+    s.chat.send('q2')
+    await expect(s.chat.idle()).resolves.toBeUndefined()
   })
 })
 

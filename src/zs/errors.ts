@@ -6,7 +6,7 @@ import {
   isZsError,
 } from '@txnlab/zerosignal'
 
-import { MAX_TICKET_MICRO_USDC } from './client'
+import { AccountInUseError, MAX_TICKET_MICRO_USDC } from './client'
 
 const AGAIN = 'Try again in a moment.'
 
@@ -25,6 +25,9 @@ export function errorLine(
   { stopped = false }: { stopped?: boolean } = {},
 ): string {
   if (stopped) return 'Stopped.'
+  if (err instanceof AccountInUseError) {
+    return 'The assistant is open in another tab of this browser. Close that tab, or use the assistant there.'
+  }
   if (!isZsError(err)) {
     // An abort signal's reason, from a page or from the runtime.
     if ((err as { name?: unknown } | null)?.name === 'AbortError') {
@@ -46,7 +49,9 @@ function zsLine(err: ZsError): string {
     case 'canceled':
       return 'Stopped.'
     case 'mbr_pool_exhausted':
-      return 'Earlier answers are still being paid for, and the app’s account can pay for two at a time. Try again in a few seconds.'
+      // A paid answer with no receipt holds its slot until its ticket is
+      // refunded, minutes after it ends (`slots.ts`).
+      return 'Earlier answers’ payments are still being settled or returned, which can take a few minutes, and the app’s account can have two open at a time. Try again shortly.'
     case 'no_tee_capacity':
       // `admitsNode` refused every node serving the model: free, priced far
       // above the rest, or without the tools the turn sends.
@@ -58,7 +63,9 @@ function zsLine(err: ZsError): string {
     case 'funds':
       return 'The app’s account can’t pay for this answer. Add money, then ask again. If you switched this app off in ZeroSignal, connect again.'
     case 'spend_cap':
-      return `Every node would set aside more than $${(MAX_TICKET_MICRO_USDC / 1e6).toFixed(2)} for this answer. Turn off web search, or start a new chat.`
+      // `ticketSpendGuard` refuses a ticket over the cap and a free one, and
+      // the SDK reports both alike once every node has been refused.
+      return `No node would take this answer at a price this app accepts: at most $${(MAX_TICKET_MICRO_USDC / 1e6).toFixed(2)} set aside, and never free. Turn off web search, start a new chat, or pick another model.`
     case 'context_exceeded':
       return 'This conversation is too long for the model. Start a new chat.'
     case 'busy':

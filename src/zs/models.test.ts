@@ -215,16 +215,14 @@ describe('admitsNode', () => {
     expect(admitsNode(node({}), model, false)).toBe(true)
   })
 
-  it('needs both web tools when the turn sends them', () => {
+  it('needs web search, and nothing more, when the turn sends it', () => {
     expect(admitsNode(node({ m: {} }, ['zs_web_search']), model, true)).toBe(
+      true,
+    )
+    expect(admitsNode(node({ m: {} }, ['zs_web_read']), model, true)).toBe(
       false,
     )
-    expect(
-      admitsNode(
-        node({ m: {} }, ['zs_web_search', 'zs_web_read']),
-        model,
-        true,
-      ),
-    ).toBe(true)
+    expect(admitsNode(node({ m: {} }, []), model, true)).toBe(false)
+    expect(admitsNode(node({ m: {} }, []), model, false)).toBe(true)
   })
 })

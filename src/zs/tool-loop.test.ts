@@ -20,7 +20,7 @@ import {
   type Progress,
   askWithTools,
 } from './tool-loop'
-import type { ChatMessage, Tool } from './turn'
+import type { ChatMessage, Tool } from './types'
 
 const messages: ChatMessage[] = [
   { role: 'user', content: 'Coffee this month?' },
@@ -151,7 +151,7 @@ describe('askWithTools', () => {
     expect(last.tools?.map((t) => t.name ?? t.type)).toEqual(['find'])
     expect(
       sent[MAX_ROUNDS - 1].body.tools?.map((t) => t.name ?? t.type),
-    ).toEqual(['find', 'zs_web_search', 'zs_web_read'])
+    ).toEqual(['find', 'zs_web_search'])
     expect(answer.text).toBe('Enough.')
     expect(answer.ended).toBe('round-limit')
   })
@@ -286,6 +286,82 @@ describe('askWithTools', () => {
     expect(answer.ended).toBe('stopped')
     expect(sent).toHaveLength(1)
     expect(console.warn).not.toHaveBeenCalled()
+  })
+
+  it('starts no further tool after Stop during one of several', async () => {
+    const stop = new AbortController()
+    const slow = tool('slow', () => new Promise(() => {}))
+    const next = tool('next')
+    const { client, sent } = fakeClient([
+      paidCalls([
+        ['c1', 'slow', '{}'],
+        ['c2', 'next', '{}'],
+      ]),
+      paidAnswer('no'),
+    ])
+    const pending = askWithTools(client, {
+      model: MODEL,
+      messages,
+      tools: [slow, next],
+      signal: stop.signal,
+    })
+    await vi.waitFor(() => expect(slow.run).toHaveBeenCalled())
+    stop.abort()
+    const answer = await pending
+    expect(answer.ended).toBe('stopped')
+    // The next call may be a change that asks the user to approve it: no
+    // card may appear after Stop.
+    expect(next.run).not.toHaveBeenCalled()
+    expect(answer.activity.map((a) => a.label)).toEqual(['slow {}'])
+    expect(sent).toHaveLength(1)
+  })
+
+  it('starts no tool when Stop lands between a turn and its tools', async () => {
+    const stop = new AbortController()
+    const find = tool('find')
+    // The turn ends cleanly; Stop comes as its payment is handed over, after
+    // its last event and before its calls run.
+    const turn = {
+      ...paidCalls([['c1', 'find', '{}']]),
+      get settle() {
+        stop.abort()
+        return Promise.resolve()
+      },
+    }
+    const { client, sent } = fakeClient([turn, paidAnswer('no')])
+    const answer = await askWithTools(client, {
+      model: MODEL,
+      messages,
+      tools: [find],
+      signal: stop.signal,
+    })
+    expect(answer.ended).toBe('stopped')
+    expect(answer.error).toBe(stop.signal.reason)
+    expect(find.run).not.toHaveBeenCalled()
+    expect(answer.lookups).toEqual([])
+    expect(sent).toHaveLength(1)
+  })
+
+  it('carries on when the progress listener throws', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const find = tool('find')
+    const { client } = fakeClient([
+      paidCalls([['c1', 'find', '{}']]),
+      paidAnswer('Done.'),
+    ])
+    const answer = await askWithTools(client, {
+      model: MODEL,
+      messages,
+      tools: [find],
+      onProgress: () => {
+        throw new Error('render failed')
+      },
+    })
+    expect(answer.ended).toBe('answered')
+    expect(answer.text).toBe('Done.')
+    expect(answer.cost).toBe(2000)
+    expect(find.run).toHaveBeenCalledTimes(1)
+    expect(error).toHaveBeenCalled()
   })
 
   it('stops mid-stream, keeping earlier rounds’ text and cost', async () => {

@@ -94,6 +94,8 @@ export function deferred<T = void>() {
 // leave the rest out.
 const ev = (e: object) => e as Event
 
+export const reserved = (expiresAt: Date) =>
+  ev({ type: 'reserve.succeeded', ticketId: 't', maxPrice: 1000, expiresAt })
 export const committed = () =>
   ev({ type: 'payment.committed', ticketId: 't', openTxId: 'x' })
 export const text = (delta: string, itemId = 'msg1') =>
@@ -151,6 +153,8 @@ export const usage = (reasoningTokens: number) =>
     reasoningTokens,
     source: 'response',
   })
+export const settleSent = () =>
+  ev({ type: 'settle.submitted', ticketId: 't', txId: 's', atomic: true })
 export const done = (finishReason = 'stop', incompleteReason = '') =>
   ev({ type: 'done', finishReason, incompleteReason, empty: false })
 

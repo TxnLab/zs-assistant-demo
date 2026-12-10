@@ -141,8 +141,6 @@ export function maxOutputFor(model: AssistantModel): number {
  */
 export const FAIR_PRICE_FACTOR = 1.5
 
-const WEB_TOOL_TYPES = ['zs_web_search', 'zs_web_read']
-
 // A free node asks no token rate at all; the SPEC has a free model skip any
 // minimum charge too, so its ticket is priced at 0.
 const free = (c: ModelCapacity) => !c.inputUsdPer1m && !c.outputUsdPer1m
@@ -157,8 +155,8 @@ const free = (c: ModelCapacity) => !c.inputUsdPer1m && !c.outputUsdPer1m
  *   stops the whole turn, as kind `funds`: "add money" to an account that has
  *   plenty. `ticketSpendGuard` refuses a free ticket too.
  * - a node pricing it far above the cheapest (FAIR_PRICE_FACTOR).
- * - a node that says it can't use tools, or lacks the web tools when the turn
- *   sends them.
+ * - a node that says it can't use tools, or lacks web search when the turn
+ *   sends it.
  *
  * A node that declares nothing for the model is let through: its ticket's
  * price still meets `ticketSpendGuard`.
@@ -179,7 +177,5 @@ export function admitsNode(
     if (!fair(c.outputUsdPer1m, model.outputUsdPer1m)) return false
     if (c.toolUse === false) return false
   }
-  if (!web) return true
-  const types = op.builtinTools.map((t) => t.type)
-  return WEB_TOOL_TYPES.every((t) => types.includes(t))
+  return !web || op.builtinTools.some((t) => t.type === 'zs_web_search')
 }

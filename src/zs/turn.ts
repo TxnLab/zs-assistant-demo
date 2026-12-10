@@ -16,134 +16,34 @@ import {
   parseCitation,
   withoutCitations,
 } from './citations'
-import { type AssistantModel, admitsNode, maxOutputFor } from './models'
+import { admitsNode, maxOutputFor } from './models'
 import {
   POOL_RETRIES,
   delay,
   isPoolFull,
   poolRetryWait,
+  refundHoldUntil,
   slotsFor,
 } from './slots'
+import type {
+  Activity,
+  Answer,
+  AskOptions,
+  ChatMessage,
+  Status,
+  Tokens,
+  ToolCall,
+} from './types'
 
 /**
- * A function the model may call. The browser runs it, and the model reads
- * its result in the next turn, which is another paid answer.
+ * The node's own tools. Only the type is sent: the node supplies the rest.
+ *
+ * Search only, no page reads (`zs_web_read`). Text the model reads, in
+ * statements and in search results, can tell it to read a page whose address
+ * carries the user's data (`https://evil.example/?d=<their totals>`), and the
+ * node would fetch that page before the app ever saw the address.
  */
-export interface Tool {
-  name: string
-  description: string
-  /** JSON Schema for the arguments. */
-  parameters: Record<string, unknown>
-  /** What the chat shows while it runs: "transactions matching “coffee”". */
-  label(args: Record<string, unknown>): string
-  /**
-   * The result for the model, as text. A throw is told to the model as a
-   * failure. A tool that changes the app's data asks the user first, inside
-   * `run`: nothing times it out, and `signal` aborts it.
-   */
-  run(args: Record<string, unknown>, signal?: AbortSignal): Promise<string>
-}
-
-/** A function call the model asked for, in chat completions' spelling. */
-export interface ToolCall {
-  id: string
-  type: 'function'
-  function: { name: string; arguments: string }
-}
-
-/** The conversation, in chat completions' spelling. */
-export type ChatMessage =
-  | { role: 'system' | 'user'; content: string }
-  | { role: 'assistant'; content: string; tool_calls?: ToolCall[] }
-  | { role: 'tool'; tool_call_id: string; content: string }
-
-/** Where a turn is, for a status line. */
-export type Status =
-  /** Waiting for an earlier answer's payment to settle: the slots are full. */
-  | 'settling'
-  | 'finding-node'
-  /** Paid; waiting for the model's first word. */
-  | 'waiting'
-  | 'thinking'
-  | 'answering'
-  /** Running the app's own tools, between turns. */
-  | 'looking-up'
-
-/** One lookup in an answer: one of the app's tools, or the node's web tools. */
-export interface Activity {
-  id: string
-  kind: 'tool' | 'web'
-  label: string
-  state: 'running' | 'done' | 'failed'
-  /** The page read, for a web read that finished. */
-  url?: string
-}
-
-export interface TurnProgress {
-  status: Status
-  /** The text so far, citations linked. */
-  text: string
-  web: readonly Activity[]
-}
-
-export interface Tokens {
-  input: number
-  /** Includes `reasoning`. */
-  output: number
-  reasoning: number
-}
-
-export interface Answer {
-  /** The answer, its `[N]` web citations linked to their sources. */
-  text: string
-  /** The web sources the node gave the model, in the order they came. */
-  citations: Citation[]
-  reasoning: string
-  /** Function calls the model asked for, instead of or after its text. */
-  toolCalls: ToolCall[]
-  web: Activity[]
-  /**
-   * What the turn cost in microUSDC: the node's charge plus the protocol fee.
-   * 0 when nothing was paid; null when it paid and the amount isn't known
-   * (no receipt, a receipt that failed its check, or the fee rate unread).
-   */
-  cost: number | null
-  /** From the node's receipt; null without one. */
-  tokens: Tokens | null
-  /** The model stopped at its output limit. */
-  truncated: boolean
-  /** The model gave no text and called nothing. */
-  empty: boolean
-  /** The node's receipt failed its check; the SDK protested it. */
-  violated: boolean
-  /** Why the turn failed, or null. What arrived before it is kept. */
-  error: unknown
-  /**
-   * Resolves once the turn's payment is sent (at once if it never paid).
-   * Never rejects. The balance is worth reading again after it.
-   */
-  settled: Promise<void>
-}
-
-export interface AskOptions {
-  model: AssistantModel
-  messages: readonly ChatMessage[]
-  tools?: readonly Tool[]
-  /**
-   * Lets the model search and read the web, through tools the node runs.
-   * Off by default: each search's results count against what a turn sets
-   * aside, so it reserves much more.
-   */
-  web?: boolean
-  /** 'none': the model must answer now. Tools are still described, since the conversation calls them. */
-  toolChoice?: 'auto' | 'none'
-  signal?: AbortSignal
-  /** Called with a new object each time something changes. */
-  onProgress?: (progress: TurnProgress) => void
-}
-
-// The node's own tools. Only the type is sent: the node supplies the rest.
-const WEB_TOOLS = [{ type: 'zs_web_search' }, { type: 'zs_web_read' }]
+const WEB_TOOLS = [{ type: 'zs_web_search' }]
 
 type ResponsesItem =
   | { role: 'system' | 'user'; content: string }
@@ -198,31 +98,39 @@ export function responsesInput(
   })
 }
 
-/** A node's news of its web tools, in words. */
+/** A node's news of a tool it runs, such as web search, in words. */
 export function webActivityLabel(
   name: string,
   done: boolean,
   action: unknown,
-): { label: string; url?: string } {
-  const a = (action && typeof action === 'object' ? action : {}) as {
-    query?: unknown
-    url?: unknown
-  }
-  const query =
-    typeof a.query === 'string' ? a.query.replace(/\s+/g, ' ').trim() : ''
+): { label: string } {
   if (name === 'zs_web_search') {
-    const what = query ? `the web for “${query.slice(0, 80)}”` : 'the web'
+    const query = (action as { query?: unknown } | null)?.query
+    const words =
+      typeof query === 'string' ? query.replace(/\s+/g, ' ').trim() : ''
+    const what = words ? `the web for “${words.slice(0, 80)}”` : 'the web'
     return { label: `${done ? 'Searched' : 'Searching'} ${what}` }
   }
-  if (name === 'zs_web_read') {
-    if (!done) return { label: 'Reading a page' }
-    // Only an http(s) page is linked: the chat renders it.
-    const url = parseCitation({ url: a.url })?.url
-    return url
-      ? { label: `Read ${new URL(url).host}`, url }
-      : { label: 'Could not read a page' }
-  }
   return { label: done ? `Ran ${name}` : `Running ${name}` }
+}
+
+/** An answer with nothing in it yet. */
+function answerOf(parts: Partial<Answer>): Answer {
+  return {
+    text: '',
+    citations: [],
+    reasoning: '',
+    toolCalls: [],
+    web: [],
+    cost: 0,
+    tokens: null,
+    truncated: false,
+    empty: false,
+    violated: false,
+    error: null,
+    settled: Promise.resolve(),
+    ...parts,
+  }
 }
 
 /**
@@ -240,33 +148,24 @@ export async function ask(client: Client, opts: AskOptions): Promise<Answer> {
         opts.onProgress?.({ status: 'settling', text: '', web: [] }),
       )
     } catch (err) {
-      return failed(err)
+      return answerOf({ error: err })
     }
-    const answer = await askOnce(client, opts)
-    slot.release(answer.settled)
+    const { answer, holdUntil } = await askOnce(client, opts)
+    slot.release(answer.settled, holdUntil)
+    // The one error sent again, and the one paid error that is. A pool-full
+    // refusal of an open the node submitted comes back with `paid: true`,
+    // since the SDK can't see whether the open landed; the refusal is the
+    // node's word that it did not. The SDK still watches that ticket and
+    // refunds it if it did. The retries are bounded by POOL_RETRIES, and
+    // each ticket by the spend cap. Any other error, paid or not, ends the
+    // answer here: once a turn may have paid, sending it again could pay
+    // twice.
     if (!isPoolFull(answer.error) || attempt >= POOL_RETRIES) return answer
     try {
       await delay(poolRetryWait(answer.error), opts.signal)
     } catch {
       return answer
     }
-  }
-}
-
-function failed(error: unknown): Answer {
-  return {
-    text: '',
-    citations: [],
-    reasoning: '',
-    toolCalls: [],
-    web: [],
-    cost: 0,
-    tokens: null,
-    truncated: false,
-    empty: false,
-    violated: false,
-    error,
-    settled: Promise.resolve(),
   }
 }
 
@@ -277,7 +176,10 @@ function costOf(ev: Extract<Event, { type: 'receipt.verified' }>) {
   return charged + Math.floor((charged * ev.feeBps) / 10_000)
 }
 
-async function askOnce(client: Client, opts: AskOptions): Promise<Answer> {
+async function askOnce(
+  client: Client,
+  opts: AskOptions,
+): Promise<{ answer: Answer; holdUntil?: number }> {
   const { model, tools = [], web = false, toolChoice = 'auto' } = opts
   const allTools = [
     ...tools.map((t) => ({
@@ -309,10 +211,15 @@ async function askOnce(client: Client, opts: AskOptions): Promise<Answer> {
   // The turn's annotations in the order they came, which is how the model
   // numbers them; one that isn't a usable link keeps its place as null.
   const numbered: (Citation | null)[] = []
-  // A call's arguments arrive in pieces, each naming its call.
+  // A call's arguments arrive in pieces. A piece can come with an empty call
+  // id and name (the SDK has them only once the node announced the call), so
+  // the pieces are keyed by the output item when there is no call id, and
+  // the id and name filled in from whichever piece has them.
   const calls = new Map<string, ToolCall>()
   let webActivity: Activity[] = []
   let paid = false
+  let expiresAt: Date | null = null
+  let settleSent = false
   let cost: number | null = 0
   let tokens: Tokens | null = null
   let reasoningTokens = 0
@@ -321,12 +228,19 @@ async function askOnce(client: Client, opts: AskOptions): Promise<Answer> {
   let violated = false
   let error: unknown = null
 
-  const report = () =>
-    opts.onProgress?.({
-      status,
-      text: linkCitations(text, numbered),
-      web: webActivity,
-    })
+  const report = () => {
+    // The listener is the UI's. Its failure must not stop the turn being
+    // read, or its receipt would go unread and its ticket unsettled.
+    try {
+      opts.onProgress?.({
+        status,
+        text: linkCitations(text, numbered),
+        web: webActivity,
+      })
+    } catch (err) {
+      console.error('onProgress threw:', err)
+    }
+  }
 
   let turn: Stream | undefined
   try {
@@ -335,6 +249,9 @@ async function askOnce(client: Client, opts: AskOptions): Promise<Answer> {
     report()
     for await (const ev of turn.events()) {
       switch (ev.type) {
+        case 'reserve.succeeded':
+          expiresAt = ev.expiresAt
+          break
         case 'payment.committed':
           paid = true
           status = 'waiting'
@@ -403,6 +320,9 @@ async function askOnce(client: Client, opts: AskOptions): Promise<Answer> {
         case 'receipt.violated':
           violated = true
           break
+        case 'settle.submitted':
+          settleSent = true
+          break
         case 'done':
           truncated =
             ev.finishReason === 'length' ||
@@ -415,10 +335,18 @@ async function askOnce(client: Client, opts: AskOptions): Promise<Answer> {
     error = turn?.err ?? err
     if (!opts.signal?.aborted) console.warn('ZeroSignal turn failed:', error)
   }
+  paid ||= isZsError(error) && error.paid
   // Paid with no verified receipt: what it cost is the escrow's to settle.
-  if (tokens === null && (paid || (isZsError(error) && error.paid))) cost = null
+  if (paid && tokens === null) cost = null
+  // A ticket with nothing to settle it holds its pool slot until the SDK
+  // refunds it, past its expiry. A pool-full open never landed, so holds
+  // nothing.
+  const holdUntil =
+    paid && tokens === null && !settleSent && !isPoolFull(error)
+      ? refundHoldUntil(expiresAt)
+      : undefined
   const toolCalls = [...calls.values()].filter((c) => c.id && c.function.name)
-  return {
+  const answer = answerOf({
     text: linkCitations(text, numbered),
     citations: numbered.filter((c): c is Citation => c !== null),
     reasoning,
@@ -435,7 +363,8 @@ async function askOnce(client: Client, opts: AskOptions): Promise<Answer> {
       () => {},
       () => {},
     ),
-  }
+  })
+  return { answer, holdUntil }
 }
 
 /**

@@ -47,7 +47,17 @@ function decode(raw: string | null): TicketRecord[] {
   return Array.isArray(parsed) ? (parsed as TicketRecord[]) : []
 }
 
+// One object for the life of the page. The SDK refuses a second live Client
+// over a journal, so that two never sweep the same tickets, but it knows a
+// journal by the object: a new one per Client would pass, over the same key.
+let journal: TicketJournal | undefined
+
+/** The journal, the same object every time. */
 export function localStorageJournal(): TicketJournal {
+  return (journal ??= create())
+}
+
+function create(): TicketJournal {
   // A read that fails must throw, never answer "no tickets": the SDK would
   // take that to mean nothing is open.
   const read = () => decode(localStorage.getItem(KEY))

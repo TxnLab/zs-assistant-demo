@@ -1,0 +1,4 @@
+# A new SDK release can be pinned the day it is published.
+minimumReleaseAgeExclude:
+  - '@txnlab/zs-proto'
+  - '@txnlab/zerosignal'

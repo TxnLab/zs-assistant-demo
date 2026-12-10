@@ -1,0 +1,69 @@
+/**
+ * Open tickets, kept in localStorage so they outlive the tab.
+ *
+ * A ticket is the money set aside for one answer. If the tab closes or
+ * reloads before the answer is paid for, the next Client reads this journal
+ * and finishes the ticket: it settles what was owed, or takes the money back.
+ * Without it (the SDK's default journal lives in memory) that money stays set
+ * aside until someone refunds it by hand, and an app account has room for only
+ * two open tickets.
+ *
+ * Every field of a record is public on chain. No prompt or answer is in one.
+ */
+import {
+  type ResolvedNetwork,
+  type TicketJournal,
+  type TicketRecord,
+  ownsRecord,
+} from '@txnlab/zerosignal'
+
+const KEY = 'zs-connect-demo:tickets'
+
+// JSON has no bigint and no bytes, and a record holds both (the escrow app's
+// id, the receipt's digest). Tagged on the way in and restored on the way out,
+// whichever field they are in, so a field a later SDK adds survives too.
+function encode(records: TicketRecord[]): string {
+  return JSON.stringify(records, (_key, value: unknown) => {
+    if (typeof value === 'bigint') return { $bigint: value.toString() }
+    if (value instanceof Uint8Array) {
+      return { $bytes: btoa(String.fromCharCode(...value)) }
+    }
+    return value
+  })
+}
+
+function decode(raw: string | null): TicketRecord[] {
+  if (raw === null) return []
+  const parsed: unknown = JSON.parse(raw, (_key, value: unknown) => {
+    if (typeof value === 'object' && value !== null) {
+      const tagged = value as { $bigint?: unknown; $bytes?: unknown }
+      if (typeof tagged.$bigint === 'string') return BigInt(tagged.$bigint)
+      if (typeof tagged.$bytes === 'string') {
+        return Uint8Array.from(atob(tagged.$bytes), (c) => c.charCodeAt(0))
+      }
+    }
+    return value
+  })
+  return Array.isArray(parsed) ? (parsed as TicketRecord[]) : []
+}
+
+export function localStorageJournal(): TicketJournal {
+  // A read that fails must throw, never answer "no tickets": the SDK would
+  // take that to mean nothing is open.
+  const read = () => decode(localStorage.getItem(KEY))
+  const write = (records: TicketRecord[]) =>
+    localStorage.setItem(KEY, encode(records))
+  return {
+    async put(rec) {
+      write([...read().filter((r) => r.ticketId !== rec.ticketId), rec])
+    },
+    async delete(ticketId) {
+      write(read().filter((r) => r.ticketId !== ticketId))
+    },
+    async list(payer: string, d: ResolvedNetwork) {
+      return read()
+        .filter((r) => r.payer === payer && ownsRecord(d, r))
+        .sort((a, b) => a.createdAt - b.createdAt)
+    },
+  }
+}

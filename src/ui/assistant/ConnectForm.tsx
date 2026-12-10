@@ -1,0 +1,118 @@
+import { useId, useState } from 'react'
+
+import { useSession, useSessionState } from './session-context'
+
+/** The amount field's id, so the header's Connect can focus it. */
+export const CONNECT_AMOUNT_ID = 'connect-amount'
+
+function networkNote(network: string): string {
+  return network === 'mainnet'
+    ? 'The money is real: USDC on Algorand mainnet.'
+    : `This build uses Algorand ${network}: test USDC, not real money.`
+}
+
+export function ConnectForm() {
+  const session = useSession()
+  const { connect, account, balance } = useSessionState()
+  const [amount, setAmount] = useState('0.50')
+  const ids = useId()
+  const canCancel = account !== null && balance.kind !== 'closed'
+  const failed =
+    connect.message !== null && !connect.busy && connect.message !== ''
+
+  return (
+    <form
+      className="connect"
+      aria-labelledby={`${ids}-title`}
+      noValidate
+      onSubmit={(e) => {
+        e.preventDefault()
+        // Synchronous on purpose: session.connect opens the ZeroSignal
+        // window, which the browser allows only inside this event.
+        session.connect(amount)
+      }}
+    >
+      {connect.reason === 'first' && (
+        <>
+          <h3 className="connect-title" id={`${ids}-title`}>
+            Ask about your spending
+          </h3>
+          <p>
+            The assistant reads this page’s data through tools, and changes it
+            only when you approve.
+          </p>
+          <p>
+            Each answer is paid, a fraction of a cent at a time, from an account
+            you fund for this app through ZeroSignal. There is no key to paste
+            and nothing to sign up for here.
+          </p>
+        </>
+      )}
+      {connect.reason === 'add-money' && (
+        <>
+          <h3 className="connect-title" id={`${ids}-title`}>
+            Add money
+          </h3>
+          <p>
+            Set the balance you want the app’s account to have. ZeroSignal shows
+            what that takes from your account before you approve.
+          </p>
+        </>
+      )}
+      {connect.reason === 'closed' && (
+        <>
+          <h3 className="connect-title" id={`${ids}-title`}>
+            This app’s account is closed
+          </h3>
+          <p>
+            If you switched the app off in ZeroSignal, connect again to give it
+            a new one.
+          </p>
+        </>
+      )}
+
+      <div className="connect-row">
+        <label className="connect-label" htmlFor={CONNECT_AMOUNT_ID}>
+          {connect.reason === 'add-money' ? 'Balance to have' : 'Start with'}
+        </label>
+        <span className="money-input money-input--large">
+          <span aria-hidden="true">$</span>
+          <input
+            id={CONNECT_AMOUNT_ID}
+            type="text"
+            inputMode="decimal"
+            autoComplete="off"
+            value={amount}
+            aria-invalid={failed && connect.message?.startsWith('Enter')}
+            aria-describedby={`${ids}-status ${ids}-note`}
+            onChange={(e) => setAmount(e.target.value)}
+          />
+        </span>
+        <button
+          type="submit"
+          className="button button--primary button--large"
+          disabled={connect.busy}
+        >
+          {connect.reason === 'add-money' ? 'Add money' : 'Connect ZeroSignal'}
+        </button>
+      </div>
+
+      <p className="connect-status" id={`${ids}-status`} role="status">
+        {connect.message}
+      </p>
+      <p className="connect-note" id={`${ids}-note`}>
+        {networkNote(account?.network ?? session.network)} ZeroSignal opens in a
+        new window; you approve the amount there.
+      </p>
+      {canCancel && (
+        <button
+          type="button"
+          className="link-button"
+          onClick={() => session.hideConnect()}
+        >
+          Cancel
+        </button>
+      )}
+    </form>
+  )
+}

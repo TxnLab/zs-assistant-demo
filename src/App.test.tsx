@@ -3,16 +3,21 @@ import userEvent from '@testing-library/user-event'
 import { App } from './App'
 import { createStore, searchTransactions } from './data'
 import type { Store } from './data'
+import { realDeps } from './ui/assistant/session'
 import { categoryKey, clearHighlights, highlight } from './ui/highlight'
 
 // A fixed today, so the twelve seeded months are 2026-01 .. 2026-12 and the
 // newest one is under way (ten days in).
 const today = () => new Date(2026, 11, 10)
 
+// No saved account: the assistant shows its connect form and never reaches
+// the network. Its own tests are in src/ui/assistant.
+const noAccount = { ...realDeps, loadAccount: () => null }
+
 function setup() {
   const store = createStore({ storage: undefined, now: today })
   const user = userEvent.setup()
-  render(<App store={store} now={today} />)
+  render(<App store={store} now={today} assistantDeps={noAccount} />)
   return { store, user }
 }
 
@@ -319,7 +324,9 @@ describe('assistant panel', () => {
   it('is docked beside the page on a wide screen', () => {
     setup()
     const aside = screen.getByRole('complementary', { name: 'Assistant' })
-    expect(aside).toHaveTextContent('The assistant goes here')
+    expect(
+      within(aside).getByRole('heading', { name: 'Ask about your spending' }),
+    ).toBeInTheDocument()
     expect(aside).not.toHaveAttribute('inert')
     expect(
       screen.queryByRole('button', { name: 'Assistant' }),

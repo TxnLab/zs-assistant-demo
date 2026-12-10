@@ -82,21 +82,34 @@ export function useAssistantPanel(): AssistantPanelState {
   return state
 }
 
-/** The control that opens the sheet. Renders nothing while docked. */
-export function AssistantToggle() {
+/**
+ * The control that opens the sheet. Renders nothing while docked.
+ * `attention` counts what waits on the user inside (changes to approve), so
+ * a closed sheet can't hide a question.
+ */
+export function AssistantToggle({ attention = 0 }: { attention?: number }) {
   const { isSheet, isOpen, open } = useAssistantPanel()
   if (!isSheet) return null
   return (
     <button
       type="button"
       id={TOGGLE_ID}
-      className="assistant-toggle"
+      className={`assistant-toggle${attention > 0 ? ' has-attention' : ''}`}
       aria-expanded={isOpen}
       aria-controls={PANEL_ID}
       onClick={open}
     >
       <ChatIcon />
       Assistant
+      {attention > 0 && ' '}
+      {attention > 0 && (
+        <span className="toggle-badge">
+          {attention}{' '}
+          <span className="sr-only">
+            {attention === 1 ? 'change' : 'changes'} waiting for your approval
+          </span>
+        </span>
+      )}
     </button>
   )
 }
@@ -104,9 +117,12 @@ export function AssistantToggle() {
 /** The panel itself. Its children are the assistant. */
 export function AssistantPanel({
   title = 'Assistant',
+  actions,
   children,
 }: {
   title?: string
+  /** Controls beside the title, such as "New chat". */
+  actions?: ReactNode
   children: ReactNode
 }) {
   const { isSheet, isOpen, close } = useAssistantPanel()
@@ -142,33 +158,23 @@ export function AssistantPanel({
           <h2 className="assistant-title" id="assistant-title">
             {title}
           </h2>
-          {isSheet && (
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="Close assistant"
-              ref={closeRef}
-              onClick={close}
-            >
-              <CloseIcon />
-            </button>
-          )}
+          <div className="assistant-actions">
+            {actions}
+            {isSheet && (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Close assistant"
+                ref={closeRef}
+                onClick={close}
+              >
+                <CloseIcon />
+              </button>
+            )}
+          </div>
         </div>
         <div className="assistant-body">{children}</div>
       </aside>
     </>
-  )
-}
-
-/** Stand-in until the real assistant is built. */
-export function AssistantPlaceholder() {
-  return (
-    <div className="assistant-placeholder">
-      <p className="placeholder-title">The assistant goes here</p>
-      <p>
-        It will read this month’s spending through tools, and file transactions
-        or set budgets once you approve.
-      </p>
-    </div>
   )
 }

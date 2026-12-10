@@ -20,7 +20,7 @@ export interface AppAccount {
   seed: Uint8Array
 }
 
-const KEY = 'zs-connect-demo:account'
+const KEY = 'zs-assistant-demo:account'
 
 const toBase64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
 const fromBase64 = (text: string) =>

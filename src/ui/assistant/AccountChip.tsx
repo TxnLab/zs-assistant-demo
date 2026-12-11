@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 
 import { useAssistantPanel } from '../AssistantPanel'
 import { CONNECT_AMOUNT_ID } from './ConnectForm'
-import { formatBalance, shortAddress } from './format'
+import { formatBalance, formatExactBalance, shortAddress } from './format'
 import type { Balance } from './session'
 import { useSession, useSessionState } from './session-context'
 
@@ -126,6 +126,13 @@ function AccountMenu({ onForget }: { onForget: () => void }) {
                 <p className="account-address" title={account.address}>
                   {shortAddress(account.address)}
                 </p>
+                {/* Exact, as the chip's cents can't be set beside an answer
+                    that cost a fraction of one. */}
+                {balance.kind === 'ok' && (
+                  <p className="account-exact num">
+                    {formatExactBalance(balance.micro)}
+                  </p>
+                )}
               </div>
               <button
                 type="button"

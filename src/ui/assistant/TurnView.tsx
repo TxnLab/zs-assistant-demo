@@ -8,17 +8,22 @@ import { ApprovalCard } from './ApprovalCard'
 import { formatCost, formatTokens, plural, statusWords } from './format'
 
 /**
- * One question and its answer. Finished turns never change, and the chat
- * hands back the same turn object for them, so `memo` skips them while the
- * running turn streams many updates a second.
+ * One question and its answer. The chat hands back the same turn object
+ * until a turn changes, so `memo` skips finished turns while the running one
+ * streams many updates a second. A stopped turn changes once more, when its
+ * background read ends and its `result` is replaced with the real cost: that
+ * is a new turn object too, so it renders.
  */
 export const TurnView = memo(function TurnView({
   turn,
   approvals,
+  settling = false,
 }: {
   turn: ChatTurn
   /** Only for the running turn: the changes it is waiting on. */
   approvals?: readonly PendingApproval[]
+  /** A stopped turn still being read and paid for in the background. */
+  settling?: boolean
 }) {
   const { progress, result } = turn
   const status = progress ? statusWords(progress.status) : null
@@ -57,14 +62,20 @@ export const TurnView = memo(function TurnView({
               <span>{result.problem}</span>
             </p>
           )}
-          <TurnMeta result={result} />
+          <TurnMeta result={result} settling={settling} />
         </>
       )}
     </article>
   )
 })
 
-function TurnMeta({ result }: { result: NonNullable<ChatTurn['result']> }) {
+function TurnMeta({
+  result,
+  settling,
+}: {
+  result: NonNullable<ChatTurn['result']>
+  settling: boolean
+}) {
   const [open, setOpen] = useState(false)
   const listId = useId()
   const n = result.activity.length
@@ -85,7 +96,11 @@ function TurnMeta({ result }: { result: NonNullable<ChatTurn['result']> }) {
             <span aria-hidden="true"> · </span>
           </>
         )}
-        <span>{formatCost(result.costMicroUsdc)}</span>
+        <span>
+          {settling
+            ? 'still being paid for, in the background'
+            : formatCost(result.costMicroUsdc)}
+        </span>
         {result.tokens && (
           <>
             <span aria-hidden="true"> · </span>

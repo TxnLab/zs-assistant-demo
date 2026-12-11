@@ -12,13 +12,15 @@ import userEvent from '@testing-library/user-event'
 
 import { App } from '../../App'
 import { createChat } from '../../assistant'
+import type { Chat, ChatState, ChatTurn } from '../../assistant'
 import { createStore, searchTransactions } from '../../data'
 import { AccountInUseError, errorLine } from '../../zs'
 import type { AppAccount, AssistantModel, ToolAnswer } from '../../zs'
 import type { askWithTools } from '../../zs'
 import { clearHighlights, isHighlighted } from '../highlight'
 import { STARTERS } from './Conversation'
-import type { SessionDeps } from './session'
+import { formatClock } from './format'
+import type { SessionDeps, SlotReading } from './session'
 
 const today = () => new Date(2026, 11, 10)
 
@@ -62,7 +64,13 @@ function approved(address = ADDRESS): ConnectResult {
 }
 
 function answer(over: Partial<ToolAnswer> = {}): ToolAnswer {
+  const cost = over.cost === undefined ? 2140 : over.cost
+  const tokens =
+    over.tokens === undefined
+      ? { input: 14_212, output: 388, reasoning: 0 }
+      : over.tokens
   return {
+    settled: Promise.resolve({ cost, tokens }),
     text: 'Groceries, mostly.',
     citations: [],
     activity: [],
@@ -73,7 +81,6 @@ function answer(over: Partial<ToolAnswer> = {}): ToolAnswer {
     truncated: false,
     empty: false,
     error: null,
-    settled: Promise.resolve(),
     ...over,
   }
 }
@@ -110,6 +117,7 @@ function setup(over: Partial<SessionDeps> = {}) {
     stopClient: vi.fn(async () => {}),
     loadModels: vi.fn(async () => ({ choices: models, default: models[0] })),
     readBalance: vi.fn(async () => 4_213_870n),
+    readSlots: vi.fn(async () => ({ size: 2, open: 0, freeAt: null })),
     createChat: vi.fn((d) => createChat({ ...d, ask })),
     ...over,
   }
@@ -509,6 +517,32 @@ describe('a conversation', () => {
     expect(screen.getByRole('button', { name: 'Send' })).toBeInTheDocument()
   })
 
+  it('a stopped answer that paid is read on, and its cost comes in', async () => {
+    const { user, calls } = setup()
+    await ready()
+    await ask(user, 'Hi')
+    await user.click(screen.getByRole('button', { name: 'Stop' }))
+    let pay!: (c: { cost: number; tokens: null }) => void
+    const settled = new Promise<{ cost: number; tokens: null }>(
+      (r) => (pay = r),
+    )
+    await act(async () =>
+      calls[0].resolve(
+        answer({ text: 'Groc', ended: 'stopped', cost: null, settled }),
+      ),
+    )
+    expect(screen.getByText('Stopped.')).toBeInTheDocument()
+    expect(
+      screen.getByText('still being paid for, in the background'),
+    ).toBeInTheDocument()
+    await user.type(question(), 'Next')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
+
+    await act(async () => pay({ cost: 2140, tokens: null }))
+    expect(screen.queryByText(/still being paid for/)).toBeNull()
+    expect(screen.getByText('$0.0021')).toBeInTheDocument()
+  })
+
   it('New chat empties the conversation', async () => {
     const { user, calls } = setup()
     await ready()
@@ -744,6 +778,8 @@ describe('the account chip', () => {
     )
     const address = screen.getByText('Q7ZK2N…4MBA')
     expect(address).toHaveAttribute('title', ADDRESS)
+    // To the last unit, under the address: answers cost fractions of a cent.
+    expect(screen.getByText('4.213870 USDC')).toBeInTheDocument()
   })
 
   it('Add money for the same account keeps the conversation', async () => {
@@ -881,5 +917,181 @@ describe('lifecycle', () => {
     await ask(user, 'Hi')
     expect(calls).toHaveLength(1)
     expect(vi.mocked(deps.createChat).mock.calls[0][0].client).toBe(client)
+  })
+})
+
+/** A chat whose state the test sets by hand, for what the chat itself decides. */
+function manualChat() {
+  let state: ChatState = { turns: [], busy: false, paying: false }
+  const listeners = new Set<() => void>()
+  const chat: Chat = {
+    get: () => state,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    },
+    send: vi.fn(),
+    stop: vi.fn(),
+    clear: vi.fn(),
+    idle: vi.fn(async () => {}),
+    abort: vi.fn(),
+  }
+  const update = (change: Partial<ChatState>) =>
+    act(() => {
+      state = { ...state, ...change }
+      for (const listener of [...listeners]) listener()
+    })
+  return { chat, update }
+}
+
+function stoppedTurn(costMicroUsdc: number | null): ChatTurn {
+  return {
+    id: 'turn-1',
+    question: 'Hi',
+    running: false,
+    progress: null,
+    result: {
+      text: 'Groceries',
+      sources: [],
+      activity: [],
+      costMicroUsdc,
+      tokens: null,
+      ended: 'stopped',
+      truncated: false,
+      empty: false,
+      problem: 'Stopped.',
+    },
+  }
+}
+
+describe('held ticket slots', () => {
+  afterEach(() => vi.useRealTimers())
+
+  const reading = (open: number, freeAt: number | null): SlotReading => ({
+    size: 2,
+    open,
+    freeAt,
+  })
+  const BOTH =
+    /^Questions are paused for nowEarlier answers were cut off before they could be paid for\. This app’s account can hold two at a time, and both are held /
+  const ONE =
+    /^An earlier answer was cut off before it could be paid for, so answers will be slower /
+
+  async function typed(user: ReturnType<typeof userEvent.setup>) {
+    await user.type(question(), 'Hi')
+    return screen.getByRole('button', { name: 'Send' })
+  }
+
+  it('says until when both are held, and holds Send', async () => {
+    const freeAt = new Date(2026, 11, 10, 8, 39).getTime()
+    const { user } = setup({ readSlots: vi.fn(async () => reading(2, freeAt)) })
+    const notice = await screen.findByText(/^Earlier answers were cut off/)
+    expect(notice.parentElement).toHaveTextContent(BOTH)
+    expect(notice).toHaveTextContent(
+      `both are held until about ${formatClock(freeAt)}. This clears by itself.`,
+    )
+    expect(await typed(user)).toBeDisabled()
+    expect(screen.getByRole('button', { name: STARTERS[0] })).toBeDisabled()
+  })
+
+  it('says up to an hour when the chain gave no time', async () => {
+    setup({ readSlots: vi.fn(async () => reading(2, null)) })
+    expect(
+      await screen.findByText(/^Earlier answers were cut off/),
+    ).toHaveTextContent(
+      'both are held for up to an hour. This clears by itself.',
+    )
+  })
+
+  it('one held is a quiet line, and Send still works', async () => {
+    const { user } = setup({ readSlots: vi.fn(async () => reading(1, null)) })
+    const line = await screen.findByText(ONE)
+    expect(line).toHaveTextContent(/slower for up to an hour\.$/)
+    expect(screen.queryByText(/^Earlier answers were cut off/)).toBeNull()
+    expect(await typed(user)).toBeEnabled()
+  })
+
+  it('none held shows nothing', async () => {
+    const { user, deps } = setup()
+    await ready()
+    await waitFor(() => expect(deps.readSlots).toHaveBeenCalled())
+    expect(screen.queryByText(/cut off before/)).toBeNull()
+    expect(await typed(user)).toBeEnabled()
+  })
+
+  it('a reading that fails shows nothing and holds nothing', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { user, deps } = setup({
+      readSlots: vi.fn(async () => Promise.reject(new Error('algod down'))),
+    })
+    await ready()
+    await waitFor(() => expect(deps.readSlots).toHaveBeenCalled())
+    expect(screen.queryByText(/cut off before/)).toBeNull()
+    expect(await typed(user)).toBeEnabled()
+    warn.mockRestore()
+  })
+
+  it('clears once a later reading finds a slot free', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    setup({
+      readSlots: vi
+        .fn()
+        .mockResolvedValueOnce(reading(2, null))
+        .mockResolvedValue(reading(0, null)),
+    })
+    await screen.findByText(/^Earlier answers were cut off/)
+    await act(() => vi.advanceTimersByTimeAsync(30_000))
+    expect(screen.queryByText(/cut off before/)).toBeNull()
+    expect(screen.getByRole('button', { name: STARTERS[0] })).toBeEnabled()
+  })
+
+  it('says nothing while this chat is paying', async () => {
+    const { chat, update } = manualChat()
+    setup({
+      readSlots: vi.fn(async () => reading(2, null)),
+      createChat: vi.fn(() => chat),
+    })
+    await screen.findByText(/^Earlier answers were cut off/)
+    update({ paying: true })
+    expect(screen.queryByText(/cut off before/)).toBeNull()
+  })
+})
+
+describe('an answer being paid for', () => {
+  it('asks before the page is left, only while it pays', async () => {
+    const add = vi.spyOn(window, 'addEventListener')
+    const { chat, update } = manualChat()
+    setup({ createChat: vi.fn(() => chat) })
+    await ready()
+    const leave = () => {
+      const e = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(e)
+      return e.defaultPrevented
+    }
+    expect(add.mock.calls.some(([type]) => type === 'beforeunload')).toBe(false)
+    expect(leave()).toBe(false)
+    update({ busy: true, paying: true })
+    expect(leave()).toBe(true)
+    update({ busy: false, paying: false })
+    expect(leave()).toBe(false)
+    add.mockRestore()
+  })
+
+  it('a stopped answer says it is still being paid for, then what it cost', async () => {
+    const { chat, update } = manualChat()
+    const { user } = setup({ createChat: vi.fn(() => chat) })
+    await ready()
+    update({ turns: [stoppedTurn(null)], busy: false, paying: true })
+    expect(screen.getByText('Stopped.')).toBeInTheDocument()
+    expect(
+      screen.getByText('still being paid for, in the background'),
+    ).toBeInTheDocument()
+    // The composer is usable while the stopped answer settles.
+    await user.type(question(), 'Next')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
+
+    update({ turns: [stoppedTurn(2140)], paying: false })
+    expect(screen.queryByText(/still being paid for/)).toBeNull()
+    expect(screen.getByText('$0.0021')).toBeInTheDocument()
   })
 })

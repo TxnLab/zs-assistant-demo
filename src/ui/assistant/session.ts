@@ -29,6 +29,7 @@ import {
   loadModels,
   openConnect,
   readBalance,
+  readSlots,
   saveAccount,
   startClient,
   stopClient,
@@ -47,10 +48,38 @@ export const APP_NAME = 'Spending'
 
 /**
  * How long a stop waits for the chat's answers to finish paying before it
- * stops the client. An aborted answer can take up to 10 s to read its
- * receipt, and a client stopped before then never pays for it in this tab.
+ * cuts them and stops the client. A stopped or cleared answer is read to the
+ * end of its turn in the background, which can take a while; one cut before
+ * its receipt is read holds a ticket slot until its ticket lapses, up to an
+ * hour. Only the next start waits on this: the panel moves on at once.
  */
-export const IDLE_WAIT_MS = 12_000
+export const IDLE_WAIT_MS = 45_000
+
+/**
+ * When the balance is read again after an answer's payment is sent, on top
+ * of the read at once. A payment lands a round or two after it is sent, and
+ * until then the chain still shows the answer's reserve locked: one read at
+ * once alone would leave the header showing less than the account holds.
+ */
+export const BALANCE_REREAD_MS = [4_000, 10_000] as const
+
+/** How often the ticket slots are read again while any is held. */
+export const SLOTS_REREAD_MS = 30_000
+
+/**
+ * How long after this tab stops paying the slots are read. Its last ticket
+ * closes when its settle lands, a round or two after it is sent: read at
+ * once, that ticket would still count as held by an earlier answer.
+ */
+export const SLOTS_AFTER_PAYING_MS = 5_000
+
+/** The account's ticket slots on chain (`readSlots` in src/zs). */
+export interface SlotReading {
+  size: number
+  open: number
+  /** When `open >= size`: when a held slot is expected to free (unix ms). */
+  freeAt: number | null
+}
 
 export interface SessionDeps {
   network: NetworkName
@@ -63,6 +92,7 @@ export interface SessionDeps {
   stopClient: typeof stopClient
   loadModels: typeof loadModels
   readBalance: typeof readBalance
+  readSlots: (client: Client) => Promise<SlotReading>
   createChat: typeof createChat
 }
 
@@ -77,6 +107,7 @@ export const realDeps: SessionDeps = {
   stopClient,
   loadModels,
   readBalance,
+  readSlots,
   createChat,
 }
 
@@ -121,6 +152,19 @@ export interface SessionState {
   connect: ConnectForm
   /** A standing note, such as the browser refusing to keep the key. */
   notice: string | null
+  /**
+   * The last reading of the account's ticket slots, or null before one, or
+   * when it could not be read (which then shows nothing and blocks nothing).
+   * Counts this tab's own tickets too: see `paying`.
+   */
+  slots: SlotReading | null
+  /**
+   * An answer of this tab is still being read or paid for, a stopped one
+   * finishing in the background or one of a chat already replaced included.
+   * Its tickets are open meanwhile, so `slots` says nothing about earlier,
+   * cut-off answers until it is false.
+   */
+  paying: boolean
 }
 
 export interface AssistantSession {
@@ -215,6 +259,8 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     balance: { kind: 'none' },
     connect: closedForm,
     notice: null,
+    slots: null,
+    paying: false,
   }
   let client: Client | null = null
   // Bumped by every start and stop: an async step that finds it changed
@@ -233,6 +279,20 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
   let releasing = 0
   let released: Promise<void> = Promise.resolve()
   let opening: Promise<unknown> | null = null
+  // The balance's late re-reads; cleared by every stop.
+  const balanceTimers = new Set<ReturnType<typeof setTimeout>>()
+  // The next reading of the slots, while one is held.
+  let slotsTimer: ReturnType<typeof setTimeout> | null = null
+  // Numbers slot readings: only the newest one's answer is kept.
+  let slotsRead = 0
+  // Every chat whose answers may still be paying: the current one, and a
+  // stopped one until it goes idle (or the stop stops waiting for it).
+  const watched = new Map<Chat, () => void>()
+  // Turns of the current chat already seen ending with a problem.
+  let seenProblems = new Set<string>()
+  // A problem turn ended while an answer was paying: read the slots once
+  // nothing is.
+  let slotsWanted = false
 
   function set(change: Partial<SessionState>): void {
     state = { ...state, ...change }
@@ -311,6 +371,7 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       modelId: null,
       balance: { kind: 'reading' },
       connect: attemptAbort ? state.connect : closedForm,
+      slots: null,
     })
 
     if (releasing > 0) {
@@ -361,14 +422,130 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       // The month on screen when the question is asked, not when the chat
       // was made.
       context: () => contextPack(opts.store.get(), opts.month(), new Date()),
-      onSettled: () => void refreshBalance(),
+      onSettled: () => {
+        if (mine === generation) balanceAfterPayment(mine)
+      },
     })
+    seenProblems = new Set()
+    slotsWanted = false
+    watch(chat)
     set({
       phase: 'ready',
       chat,
       models: models.choices,
       modelId: models.default.id,
     })
+    void refreshSlots()
+  }
+
+  /**
+   * Reads the balance now, then again as the payment lands (see
+   * `BALANCE_REREAD_MS`). Reads for a session since replaced are dropped.
+   */
+  function balanceAfterPayment(mine: number): void {
+    void refreshBalance()
+    for (const ms of BALANCE_REREAD_MS) {
+      const timer = setTimeout(() => {
+        balanceTimers.delete(timer)
+        if (mine === generation) void refreshBalance()
+      }, ms)
+      balanceTimers.add(timer)
+    }
+  }
+
+  function clearSlotsTimer(): void {
+    if (slotsTimer !== null) clearTimeout(slotsTimer)
+    slotsTimer = null
+  }
+
+  async function refreshSlots(): Promise<void> {
+    const c = client
+    if (!c) return
+    const mine = ++slotsRead
+    clearSlotsTimer()
+    let reading: SlotReading
+    try {
+      reading = await deps.readSlots(c)
+    } catch (err) {
+      if (client !== c || mine !== slotsRead) return
+      // Only a reason to say nothing: the question itself still says why it
+      // failed, if it does.
+      console.warn('Reading the ticket slots failed:', err)
+      set({ slots: null })
+      return
+    }
+    if (client !== c || mine !== slotsRead) return
+    set({ slots: reading })
+    if (reading.open <= 0) return
+    // Read again while a slot is held, so its notice goes when it frees,
+    // and at the time the chain gave for it, if that comes sooner.
+    let wait: number = SLOTS_REREAD_MS
+    if (reading.open >= reading.size && reading.freeAt !== null) {
+      wait = Math.min(wait, Math.max(reading.freeAt - Date.now(), 1_000))
+    }
+    slotsTimer = setTimeout(() => {
+      slotsTimer = null
+      if (client === c) void refreshSlots()
+    }, wait)
+  }
+
+  function anyPaying(): boolean {
+    for (const chat of watched.keys()) if (chat.get().paying) return true
+    return false
+  }
+
+  function watch(chat: Chat): void {
+    if (watched.has(chat)) return
+    watched.set(
+      chat,
+      chat.subscribe(() => onChatChange(chat)),
+    )
+  }
+
+  function unwatch(chat: Chat): void {
+    watched.get(chat)?.()
+    watched.delete(chat)
+    syncPaying()
+  }
+
+  /**
+   * Keeps `paying` up to date, and once nothing is paying reads the slots
+   * if a problem turn asked for it or a slot was last seen held: a reading
+   * taken while this tab paid counted its own tickets.
+   */
+  function syncPaying(): void {
+    const paying = anyPaying()
+    if (paying === state.paying) return
+    set({ paying })
+    if (paying) return
+    if (slotsWanted || (state.slots?.open ?? 0) > 0) {
+      slotsWanted = false
+      clearSlotsTimer()
+      const c = client
+      slotsTimer = setTimeout(() => {
+        slotsTimer = null
+        if (client === c) void refreshSlots()
+      }, SLOTS_AFTER_PAYING_MS)
+    }
+  }
+
+  function onChatChange(chat: Chat): void {
+    if (chat === state.chat) {
+      for (const turn of chat.get().turns) {
+        if (!turn.result?.problem || seenProblems.has(turn.id)) continue
+        seenProblems.add(turn.id)
+        // An answer that ended with a problem may have left its ticket open
+        // (or failed because every slot was held): worth a look.
+        slotsWanted = true
+      }
+    }
+    syncPaying()
+    // Nothing was paying (a question refused before it opened, say): its
+    // reason is worth reading at once.
+    if (slotsWanted && !state.paying) {
+      slotsWanted = false
+      void refreshSlots()
+    }
   }
 
   /**
@@ -387,9 +564,21 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     chat?.clear()
     const old = client
     client = null
-    set({ chat: null })
+    for (const timer of balanceTimers) clearTimeout(timer)
+    balanceTimers.clear()
+    clearSlotsTimer()
+    slotsRead++
+    set({ chat: null, slots: null })
     const work = (async () => {
-      if (chat) await atMost(chat.idle(), IDLE_WAIT_MS)
+      if (chat) {
+        // Still watched while it pays, so `paying` (and the page's leave
+        // prompt) covers an answer finishing behind a Forget or a restart.
+        await atMost(chat.idle(), IDLE_WAIT_MS)
+        // Anything still reading now would be read against a closed client:
+        // cut it first. A no-op once the chat is idle.
+        chat.abort()
+        unwatch(chat)
+      }
       if (old) await stopQuietly(old)
     })()
     track(work)

@@ -1,7 +1,10 @@
 import type { AssistantModel } from '../../zs'
 import {
+  countWord,
   formatBalance,
+  formatClock,
   formatCost,
+  formatExactBalance,
   formatTokens,
   parseAmount,
   rateLabel,
@@ -86,4 +89,30 @@ it('writes a model’s rates compactly', () => {
   } as AssistantModel
   expect(rateShort(m)).toBe('$0.10/$0.035')
   expect(rateLabel(m)).toBe('$0.10 in · $0.035 out per 1M tokens')
+})
+
+describe('formatExactBalance', () => {
+  it.each([
+    [462_713n, '0.462713 USDC'],
+    [0n, '0.000000 USDC'],
+    [3n, '0.000003 USDC'],
+    [1_234_500_000n, '1,234.500000 USDC'],
+  ])('%s microUSDC is %j', (micro, text) => {
+    expect(formatExactBalance(micro)).toBe(text)
+  })
+})
+
+describe('formatClock', () => {
+  it('is hours and minutes, no seconds', () => {
+    const text = formatClock(new Date(2026, 11, 10, 8, 39, 41).getTime())
+    expect(text).toMatch(/8.39/)
+    expect(text).not.toMatch(/41/)
+  })
+})
+
+describe('countWord', () => {
+  it('spells small counts and leaves large ones as digits', () => {
+    expect(countWord(2)).toBe('two')
+    expect(countWord(12)).toBe('12')
+  })
 })

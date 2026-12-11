@@ -1,11 +1,17 @@
 import type { Client } from '@txnlab/zerosignal'
 
-import type { Chat } from '../../assistant'
+import type { Chat, ChatState, ChatTurn } from '../../assistant'
 import { createStore } from '../../data'
 import { AccountInUseError, errorLine } from '../../zs'
 import type { AppAccount, AssistantModel, ConnectResult } from '../../zs'
-import { IDLE_WAIT_MS, createAssistantSession } from './session'
-import type { SessionDeps } from './session'
+import {
+  BALANCE_REREAD_MS,
+  IDLE_WAIT_MS,
+  SLOTS_AFTER_PAYING_MS,
+  SLOTS_REREAD_MS,
+  createAssistantSession,
+} from './session'
+import type { SessionDeps, SlotReading } from './session'
 
 const account: AppAccount = {
   network: 'mainnet',
@@ -46,12 +52,13 @@ const toAppAccount: SessionDeps['toAppAccount'] = (r) => ({
 /** A chat whose `idle` the test settles by hand. */
 function fakeChat(idle: Promise<void>) {
   return {
-    get: () => ({ turns: [], busy: false }),
+    get: () => ({ turns: [], busy: false, paying: false }),
     subscribe: () => () => {},
     send: vi.fn(),
     stop: vi.fn(),
     clear: vi.fn(),
     idle: vi.fn(() => idle),
+    abort: vi.fn(),
   } satisfies Chat
 }
 
@@ -69,6 +76,7 @@ function deps(over: Partial<SessionDeps> = {}): SessionDeps {
     stopClient: vi.fn(async () => {}),
     loadModels: vi.fn(async () => ({ choices: [], default: null })),
     readBalance: vi.fn(async () => 1_000_000n),
+    readSlots: vi.fn(async () => ({ size: 2, open: 0, freeAt: null })),
     createChat: vi.fn(),
     ...over,
   }
@@ -285,6 +293,54 @@ describe('stopping a chat', () => {
   })
 })
 
+describe('tearing down a chat still reading', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('waits the bound, then cuts the chat before stopClient', async () => {
+    const chat = fakeChat(new Promise(() => {}))
+    const order: string[] = []
+    chat.abort.mockImplementation(() => void order.push('abort'))
+    const { d, s } = session({
+      loadModels: vi.fn(async () => ({ choices: [model], default: model })),
+      createChat: vi.fn(() => chat),
+      stopClient: vi.fn(async () => void order.push('stopClient')),
+    })
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    vi.useFakeTimers()
+    void s.forget()
+    // The panel moves on at once; only the teardown waits.
+    expect(s.get().phase).toBe('no-account')
+    await vi.advanceTimersByTimeAsync(IDLE_WAIT_MS - 1)
+    expect(chat.abort).not.toHaveBeenCalled()
+    expect(d.stopClient).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(order).toEqual(['abort', 'stopClient'])
+  })
+
+  it('a run that finishes in time is not cut early, and the stop goes on at once', async () => {
+    const idle = deferred<void>()
+    const chat = fakeChat(idle.promise)
+    const { d, s } = session({
+      loadModels: vi.fn(async () => ({ choices: [model], default: model })),
+      createChat: vi.fn(() => chat),
+    })
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    vi.useFakeTimers()
+    const stopped = s.dispose()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(chat.abort).not.toHaveBeenCalled()
+    idle.resolve()
+    await stopped
+    // Well before the bound: the cut after idle is a no-op on an idle chat.
+    expect(d.stopClient).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(chat.abort).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(d.stopClient).mock.invocationCallOrder[0],
+    )
+  })
+})
+
 describe('a failed start', () => {
   it('says the account is in use in another tab, in errorLine’s words', async () => {
     const err = new AccountInUseError()
@@ -489,5 +545,232 @@ describe('the account lock', () => {
     await vi.waitFor(() => expect(lock.startClient).toHaveBeenCalledTimes(2))
     await vi.waitFor(() => expect(s.get().phase).toBe('failed'))
     expect(s.get().error).toBe(errorLine(new AccountInUseError()))
+  })
+})
+
+/** A chat whose state the test sets by hand. */
+function manualChat() {
+  let state: ChatState = { turns: [], busy: false, paying: false }
+  const listeners = new Set<() => void>()
+  const chat: Chat = {
+    get: () => state,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    },
+    send: vi.fn(),
+    stop: vi.fn(),
+    clear: vi.fn(),
+    idle: vi.fn(async () => {}),
+    abort: vi.fn(),
+  }
+  const update = (change: Partial<ChatState>) => {
+    state = { ...state, ...change }
+    for (const listener of [...listeners]) listener()
+  }
+  return { chat, update }
+}
+
+function failedTurn(id: string): ChatTurn {
+  return {
+    id,
+    question: 'Hi',
+    running: false,
+    progress: null,
+    result: {
+      text: '',
+      sources: [],
+      activity: [],
+      costMicroUsdc: null,
+      tokens: null,
+      ended: 'failed',
+      truncated: false,
+      empty: false,
+      problem: 'Something went wrong.',
+    },
+  }
+}
+
+const readyWith = (chat: Chat) => ({
+  loadModels: vi.fn(async () => ({ choices: [model], default: model })),
+  createChat: vi.fn(() => chat),
+})
+
+describe('the balance after a payment', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('is read at once, then as the payment lands', async () => {
+    const { d, s } = session(readyWith(fakeChat(Promise.resolve())))
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    await flush()
+    vi.mocked(d.readBalance).mockClear()
+    vi.useFakeTimers()
+    const { onSettled } = vi.mocked(d.createChat).mock.calls[0][0]
+    onSettled?.()
+    expect(d.readBalance).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(BALANCE_REREAD_MS[0] - 1)
+    expect(d.readBalance).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(d.readBalance).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(BALANCE_REREAD_MS[1])
+    expect(d.readBalance).toHaveBeenCalledTimes(3)
+  })
+
+  it('shows the later, higher reading once the reserve is released', async () => {
+    const { d, s } = session(readyWith(fakeChat(Promise.resolve())))
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    vi.useFakeTimers()
+    vi.mocked(d.readBalance)
+      .mockResolvedValueOnce(410_000n)
+      .mockResolvedValue(462_713n)
+    vi.mocked(d.createChat).mock.calls[0][0].onSettled?.()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(s.get().balance).toEqual({ kind: 'ok', micro: 410_000n })
+    await vi.advanceTimersByTimeAsync(BALANCE_REREAD_MS[0])
+    expect(s.get().balance).toEqual({ kind: 'ok', micro: 462_713n })
+  })
+
+  it('a session replaced since drops the late reads', async () => {
+    const { d, s } = session(readyWith(fakeChat(Promise.resolve())))
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    vi.useFakeTimers()
+    const { onSettled } = vi.mocked(d.createChat).mock.calls[0][0]
+    onSettled?.()
+    s.retry()
+    await vi.waitFor(() => expect(d.createChat).toHaveBeenCalledTimes(2))
+    await vi.advanceTimersByTimeAsync(0)
+    const before = vi.mocked(d.readBalance).mock.calls.length
+    await vi.advanceTimersByTimeAsync(BALANCE_REREAD_MS[1] + 1)
+    // And the old chat's own late settle starts nothing either.
+    onSettled?.()
+    await vi.advanceTimersByTimeAsync(BALANCE_REREAD_MS[1] + 1)
+    expect(d.readBalance).toHaveBeenCalledTimes(before)
+  })
+
+  it('dispose clears the late reads', async () => {
+    const { d, s } = session(readyWith(fakeChat(Promise.resolve())))
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    vi.useFakeTimers()
+    vi.mocked(d.createChat).mock.calls[0][0].onSettled?.()
+    const before = vi.mocked(d.readBalance).mock.calls.length
+    await s.dispose()
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(BALANCE_REREAD_MS[1] + 1)
+    expect(d.readBalance).toHaveBeenCalledTimes(before)
+  })
+})
+
+describe('the ticket slots', () => {
+  afterEach(() => vi.useRealTimers())
+
+  const both = (freeAt: number | null): SlotReading => ({
+    size: 2,
+    open: 2,
+    freeAt,
+  })
+
+  it('are read once the session is ready', async () => {
+    const { d, s } = session({
+      ...readyWith(fakeChat(Promise.resolve())),
+      readSlots: vi.fn(async () => both(null)),
+    })
+    s.init()
+    await vi.waitFor(() => expect(s.get().slots).toEqual(both(null)))
+    const client = await vi.mocked(d.startClient).mock.results[0].value
+    expect(d.readSlots).toHaveBeenCalledWith(client)
+  })
+
+  it('a reading that fails is no reading', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { d, s } = session({
+      ...readyWith(fakeChat(Promise.resolve())),
+      readSlots: vi.fn(async () => Promise.reject(new Error('algod down'))),
+    })
+    s.init()
+    await vi.waitFor(() => expect(d.readSlots).toHaveBeenCalled())
+    await flush()
+    expect(s.get().slots).toBeNull()
+    warn.mockRestore()
+  })
+
+  it('are read again every 30 s while held, and no more once free', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const { d, s } = session({
+      ...readyWith(fakeChat(Promise.resolve())),
+      readSlots: vi
+        .fn()
+        .mockResolvedValueOnce(both(Date.now() + 60 * 60_000))
+        .mockResolvedValueOnce({ size: 2, open: 1, freeAt: null })
+        .mockResolvedValue({ size: 2, open: 0, freeAt: null }),
+    })
+    s.init()
+    await vi.waitFor(() => expect(s.get().slots?.open).toBe(2))
+    await vi.advanceTimersByTimeAsync(SLOTS_REREAD_MS)
+    expect(s.get().slots?.open).toBe(1)
+    await vi.advanceTimersByTimeAsync(SLOTS_REREAD_MS)
+    expect(s.get().slots?.open).toBe(0)
+    await vi.advanceTimersByTimeAsync(SLOTS_REREAD_MS * 4)
+    expect(d.readSlots).toHaveBeenCalledTimes(3)
+  })
+
+  it('are read at the time a held slot frees, when that is sooner', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const { d, s } = session({
+      ...readyWith(fakeChat(Promise.resolve())),
+      readSlots: vi
+        .fn()
+        .mockImplementationOnce(async () => both(Date.now() + 5_000))
+        .mockResolvedValue({ size: 2, open: 0, freeAt: null }),
+    })
+    s.init()
+    await vi.waitFor(() => expect(s.get().slots?.open).toBe(2))
+    await vi.advanceTimersByTimeAsync(5_100)
+    expect(d.readSlots).toHaveBeenCalledTimes(2)
+    expect(s.get().slots?.open).toBe(0)
+  })
+
+  it('are read after an answer ends with a problem, once its settle can have landed', async () => {
+    const { chat, update } = manualChat()
+    const { d, s } = session(readyWith(chat))
+    s.init()
+    await vi.waitFor(() => expect(d.readSlots).toHaveBeenCalledTimes(1))
+    await flush()
+    vi.useFakeTimers()
+
+    update({ busy: true, paying: true })
+    expect(s.get().paying).toBe(true)
+    update({ busy: false, turns: [failedTurn('t1')] })
+    expect(d.readSlots).toHaveBeenCalledTimes(1)
+    update({ paying: false })
+    expect(s.get().paying).toBe(false)
+    await vi.advanceTimersByTimeAsync(SLOTS_AFTER_PAYING_MS - 1)
+    expect(d.readSlots).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(d.readSlots).toHaveBeenCalledTimes(2)
+
+    // The same turn again is not a new problem; a new one is.
+    update({ turns: [failedTurn('t1')] })
+    expect(d.readSlots).toHaveBeenCalledTimes(2)
+    update({ turns: [failedTurn('t1'), failedTurn('t2')] })
+    expect(d.readSlots).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps `paying` while a stopped chat finishes behind a restart', async () => {
+    const { chat, update } = manualChat()
+    const idle = deferred<void>()
+    vi.mocked(chat.idle).mockImplementation(() => idle.promise)
+    const { s } = session(readyWith(chat))
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    update({ paying: true })
+    void s.forget()
+    expect(s.get().paying).toBe(true)
+    update({ paying: false })
+    expect(s.get().paying).toBe(false)
+    idle.resolve()
   })
 })

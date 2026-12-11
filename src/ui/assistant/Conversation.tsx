@@ -22,11 +22,13 @@ export function Conversation({
   approvals,
   onAsk,
   starters = true,
+  startersDisabled = false,
 }: {
   chat: ChatState
   approvals: readonly PendingApproval[]
   onAsk: (question: string) => void
   starters?: boolean
+  startersDisabled?: boolean
 }) {
   const scroller = useRef<HTMLDivElement>(null)
   // Follows the answer down as it streams, until the user scrolls up to
@@ -64,6 +66,7 @@ export function Conversation({
                     <button
                       type="button"
                       className="starter"
+                      disabled={startersDisabled}
                       onClick={() => onAsk(q)}
                     >
                       {q}
@@ -78,6 +81,13 @@ export function Conversation({
               key={turn.id}
               turn={turn}
               approvals={turn === running ? approvals : undefined}
+              // A stopped answer is read to its end, and paid for, in the
+              // background; its cost comes in with the result that ends it.
+              settling={
+                chat.paying &&
+                turn.result?.ended === 'stopped' &&
+                turn.result.costMicroUsdc === null
+              }
             />
           ))}
 

@@ -9,6 +9,7 @@ export const COMPOSER_ID = 'assistant-question'
 
 export function Composer({
   busy,
+  held = false,
   models,
   modelId,
   web,
@@ -18,6 +19,8 @@ export function Composer({
   onWeb,
 }: {
   busy: boolean
+  /** Every ticket slot is held: a question could not open (see SlotsNotice). */
+  held?: boolean
   models: readonly AssistantModel[]
   modelId: string | null
   web: boolean
@@ -28,7 +31,7 @@ export function Composer({
 }) {
   const [text, setText] = useState('')
   const ids = useId()
-  const canSend = !busy && text.trim() !== ''
+  const canSend = !busy && !held && text.trim() !== ''
   const model = models.find((m) => m.id === modelId)
 
   function send() {

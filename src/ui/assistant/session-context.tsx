@@ -38,6 +38,28 @@ export function useAssistantSessionLifecycle(
       void session.dispose()
     }
   }, [session])
+
+  const paying = useSyncExternalStore(
+    session.subscribe,
+    () => session.get().paying,
+  )
+  useEffect(() => {
+    if (!paying) return
+    // A reload or a closed tab while an answer is being paid for leaves its
+    // ticket unpaid: the node then posts its claim alone, and the ticket
+    // holds one of the account's two slots until it lapses, which can be up
+    // to an hour. So the browser asks first, but only then: a page with a
+    // `beforeunload` handler is kept out of the back/forward cache, and a
+    // prompt on every leave would be a nag.
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      // Older browsers ask only when this is set to a non-empty string; none
+      // shows it.
+      e.returnValue = 'An answer is still being paid for.'
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [paying])
   return session
 }
 
@@ -62,7 +84,7 @@ export function useSessionState(): SessionState {
   return useSyncExternalStore(session.subscribe, session.get)
 }
 
-const NO_CHAT: ChatState = { turns: [], busy: false }
+const NO_CHAT: ChatState = { turns: [], busy: false, paying: false }
 const noop = () => () => {}
 
 /** The conversation, or an empty one before the chat exists. */

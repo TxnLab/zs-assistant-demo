@@ -1155,6 +1155,32 @@ td.c-amount {
   font-size: 12.5px;
 }
 
+/* Earlier answers' tickets hold the account's slots. */
+.slots-notice {
+  display: grid;
+  gap: 4px;
+  flex: none;
+  margin: 0 16px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  background: var(--sunken);
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+
+.slots-notice-title {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.slots-line {
+  flex: none;
+  margin: 0 16px 8px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
 /* ---------- Connect ---------- */
 
 .connect {
@@ -1922,6 +1948,11 @@ td.c-amount {
 .account-address {
   color: var(--ink-2);
   font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.account-exact {
+  color: var(--ink-3);
   font-size: 12px;
 }
 

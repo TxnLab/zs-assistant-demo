@@ -25,7 +25,26 @@ export function formatBalance(micro: bigint): string {
   return `$${dollars.toLocaleString('en-US')}.${String(cents % 100n).padStart(2, '0')}`
 }
 
-/** What an answer cost: "$0.0021", "under $0.0001", or that it is unknown. */
+/**
+ * A balance to the last unit: 462713n -> "0.462713 USDC". Answers cost a
+ * fraction of a cent, so the dollars and cents alone can't be checked
+ * against them.
+ */
+export function formatExactBalance(micro: bigint): string {
+  const whole = micro / 1_000_000n
+  const fraction = String(micro % 1_000_000n).padStart(6, '0')
+  return `${whole.toLocaleString('en-US')}.${fraction} USDC`
+}
+
+/** A time later today, as the reader's clock shows it: "8:39 AM". */
+export function formatClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  })
+}
+
+/** What an answer cost:"$0.0021", "under $0.0001", or that it is unknown. */
 export function formatCost(micro: number | null): string {
   if (micro === null) return 'cost not known yet'
   if (micro === 0) return 'nothing paid'
@@ -78,6 +97,13 @@ export function rateLabel(m: AssistantModel): string {
 /** The same, for a menu option: "$0.10/$0.40". */
 export function rateShort(m: AssistantModel): string {
   return `${rate(m.inputUsdPer1m)}/${rate(m.outputUsdPer1m)}`
+}
+
+const WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six']
+
+/** A small count in words: 2 -> "two". */
+export function countWord(n: number): string {
+  return WORDS[n] ?? String(n)
 }
 
 export function plural(n: number, one: string, many = `${one}s`): string {

@@ -3,6 +3,8 @@ import type { ReactNode } from 'react'
 import { ConnectForm } from './ConnectForm'
 import { Composer } from './Composer'
 import { Conversation } from './Conversation'
+import { countWord, formatClock } from './format'
+import type { SlotReading } from './session'
 import {
   useChatState,
   usePendingApprovals,
@@ -76,10 +78,17 @@ function ReadyView() {
   const state = useSessionState()
   const chat = useChatState()
   const approvals = usePendingApprovals()
-  const send = (q: string) => state.chat?.send(q)
   // A closed account can't pay: the form above says so, and nothing here
   // invites a question that would only fail.
   const closed = state.balance.kind === 'closed'
+  // While this tab pays, its own tickets are among those open, so the
+  // reading says nothing about earlier answers until it is done.
+  const slots = state.paying ? null : state.slots
+  // Every slot held: a question could not open, and would only fail.
+  const held = slots !== null && slots.open >= slots.size
+  const send = (q: string) => {
+    if (!held) state.chat?.send(q)
+  }
 
   return (
     <>
@@ -94,10 +103,13 @@ function ReadyView() {
         approvals={approvals}
         onAsk={send}
         starters={!closed}
+        startersDisabled={held}
       />
+      {!closed && slots && slots.open > 0 && <SlotsNotice slots={slots} />}
       {!closed && (
         <Composer
           busy={chat.busy}
+          held={held}
           models={state.models}
           modelId={state.modelId}
           web={state.web}
@@ -108,6 +120,43 @@ function ReadyView() {
         />
       )}
     </>
+  )
+}
+
+/**
+ * Says why questions are refused or slow when tickets of earlier answers
+ * still hold the account's slots. Such a ticket is one an answer cut off
+ * before it was paid for (a reload, say) left open: it closes only when it
+ * lapses, which the node sets, up to an hour away.
+ */
+function SlotsNotice({ slots }: { slots: SlotReading }) {
+  const until =
+    slots.freeAt === null
+      ? 'for up to an hour'
+      : `until about ${formatClock(slots.freeAt)}`
+  if (slots.open < slots.size) {
+    return (
+      <p className="slots-line" role="status">
+        An earlier answer was cut off before it could be paid for, so answers
+        will be slower {until}.
+      </p>
+    )
+  }
+  const held =
+    slots.size === 1
+      ? 'it is held'
+      : slots.size === 2
+        ? 'both are held'
+        : 'all are held'
+  return (
+    <div className="slots-notice" role="status">
+      <p className="slots-notice-title">Questions are paused for now</p>
+      <p>
+        Earlier answers were cut off before they could be paid for. This app’s
+        account can hold {countWord(slots.size)} at a time, and {held} {until}.
+        This clears by itself.
+      </p>
+    </div>
   )
 }
 

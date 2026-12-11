@@ -83,9 +83,18 @@ at $0.25, and refuses a node priced well above the model's cheapest.
 
 **An app account has two ticket slots.** A turn holds one from the moment it
 pays until its payment settles, a few seconds after the answer ends. An answer
-with lookups is several turns in quick succession, so `slots.ts` makes each
-wait for a free slot, and `ask` retries the one error that means the pool was
-still full.
+with lookups is several turns in quick succession, so before each turn
+`slots.ts` reads how many tickets the account has open on chain and waits for
+a free one.
+
+**A cut-off answer costs a slot, so don't cut one off.** When a paid answer
+ends before the app has checked its receipt (its stream was aborted, or the
+page was reloaded), the node's charge stands alone and the ticket keeps its
+slot until it expires. A node sets how long that is, and it can be an hour.
+So Stop ends the answer on screen but lets the turn already paid for finish
+in the background, which costs the rest of one turn. The page asks before it
+closes while an answer is being paid for. When both slots are held, the app
+says so and until about when.
 
 **One tab at a time.** Two clients on one account would share those slots and
 one ticket journal. The app holds a Web Lock per account and tells a second

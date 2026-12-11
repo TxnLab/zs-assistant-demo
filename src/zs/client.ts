@@ -216,11 +216,11 @@ const STOP_WAIT_MS = 15_000
  * account for another tab.
  *
  * It waits only for payments already under way. An answer still running, or
- * one just stopped (after a Stop the SDK reads on for up to 10 s for the
- * node's receipt, which the payment needs), has not started its payment yet:
- * await `chat.idle()` first. A payment still unsent after the wait, or a
- * ticket closed before its receipt was read, is left to the journal: the next
- * Client finishes it, refunding a ticket with no receipt once it expires.
+ * one stopped and still being read in the background, has not started its
+ * payment yet: await `chat.idle()` first. A ticket closed before its receipt
+ * was read is left to the journal, and that is not cheap: the node's charge
+ * then stands alone on the ticket, which keeps its slot until it lapses at
+ * the ticket's deadline.
  */
 export async function stopClient(client: Client): Promise<void> {
   try {

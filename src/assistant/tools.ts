@@ -4,9 +4,10 @@
  * (`approvals.ts`) before they touch the store.
  *
  * The model fills in each tool's arguments, so none is trusted
- * (`tool-args.ts`). A wrong argument is not an error: the tool answers with a
- * sentence telling the model what to fix, and nothing runs. Only a real
- * failure throws.
+ * (`tool-args.ts`). A wrong argument is refused before anything runs: the
+ * tool throws a sentence telling the model what to fix, and the tool loop
+ * shows the lookup as failed, logs what the model sent, and passes the
+ * sentence on.
  *
  * Merchant names and memos are other people's text. Each one reaches the
  * model through `untrusted`, in a fence the system prompt explains.
@@ -26,7 +27,6 @@ import type { Approvals } from './approvals'
 import { isoDay } from './context'
 import {
   type Args,
-  BadArguments,
   DEFAULT_LIMIT,
   GROUP_BYS,
   MAX_IDS,
@@ -63,10 +63,9 @@ const DECLINED =
   "The user declined this change. Nothing was changed. Don't propose it again unless they ask."
 
 /**
- * A tool whose arguments are read once by `parse`. The label is built from
- * the same reading, or is `otherwise` when the arguments are bad, since it
- * is shown before the tool runs. Bad arguments come back to the model as the
- * tool's result.
+ * A tool whose arguments are read once by `parse`, which throws BadArguments
+ * to refuse them. The label is built from the same reading, or is `otherwise`
+ * when the arguments are bad, since it is shown before the tool runs.
  */
 function tool<A>(spec: {
   name: string
@@ -89,14 +88,7 @@ function tool<A>(spec: {
       }
     },
     async run(args, signal) {
-      let a: A
-      try {
-        a = spec.parse(args)
-      } catch (err) {
-        if (err instanceof BadArguments) return err.message
-        throw err
-      }
-      return spec.run(a, signal)
+      return spec.run(spec.parse(args), signal)
     },
   }
 }

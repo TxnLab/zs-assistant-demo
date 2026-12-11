@@ -18,6 +18,7 @@ Answer questions about the user's spending from that data.
 export const TOOLS_NOTE = `
 The data below is a summary of the month on screen. For anything else, including individual transactions, use the tools. Use them freely: a lookup costs the user a fraction of a cent. Ask for what you need in one go, several calls at once where they're independent. Don't announce a lookup ("let me check"): the user sees each one. Everything you write is shown as one answer, so when a later lookup adds to what you've written, continue from it rather than repeat it.
 Look transactions up before filing them, so the ids are real. Make as few set_category calls as you can: one per category, listing all its transactions.
+When the user asks for a change (to file, sort out or categorise transactions, or to set or remove a budget), make it by calling the tool in this answer. Describing what you would do is not doing it.
 `.trim()
 
 export const WEB_NOTE_ON = `

@@ -10,6 +10,7 @@ import {
 } from '@txnlab/zerosignal'
 
 import type { AssistantModel } from './models'
+import { type SlotsChain, slotsFor } from './slots'
 
 export interface Script {
   events?: Event[]
@@ -33,22 +34,40 @@ export interface Sent {
   }
 }
 
-export function fakeClient(scripts: Script[], slots = 2) {
+/** A chain whose account never has a ticket open but this page's. */
+export const emptyChain = (): SlotsChain => ({
+  openTickets: async () => 0,
+  freeAt: async () => null,
+})
+
+/**
+ * A Client playing `scripts` in order, its slot gate reading `chain`.
+ * `signals` holds the signal each turn's stream was given.
+ */
+export function fakeClient(
+  scripts: Script[],
+  slots = 2,
+  chain: SlotsChain = emptyChain(),
+) {
   const sent: Sent[] = []
+  const signals: (AbortSignal | undefined)[] = []
   const client = {
     config: { concurrentSlots: slots },
     stream(request: Request, signal?: AbortSignal) {
       const script = scripts.shift()
       if (!script) throw new Error('no turn scripted')
       sent.push({ request, body: JSON.parse(request.body as string) })
+      signals.push(signal)
       return fakeStream(script, signal)
     },
-  }
-  return { client: client as unknown as Client, sent }
+  } as unknown as Client
+  slotsFor(client, chain)
+  return { client, sent, signals }
 }
 
 function fakeStream(script: Script, signal?: AbortSignal) {
   let started = false
+  let paid = false
   let err: unknown
   return {
     get err() {
@@ -62,14 +81,24 @@ function fakeStream(script: Script, signal?: AbortSignal) {
           if (script.hold?.at === i) await script.hold.until
           await Promise.resolve()
           if (signal?.aborted) {
-            throw new ZsError({
-              kind: 'interrupted',
-              code: 'stream_interrupted',
-              message: 'aborted',
-              paid: true,
-            })
+            // As the SDK: cancelled before payment, interrupted after.
+            throw paid
+              ? new ZsError({
+                  kind: 'interrupted',
+                  code: 'stream_interrupted',
+                  message: 'aborted',
+                  paid: true,
+                })
+              : new ZsError({
+                  kind: 'interrupted',
+                  code: 'canceled',
+                  message: 'aborted',
+                })
           }
-          if (i < events.length) yield events[i]
+          if (i < events.length) {
+            paid ||= events[i].type === 'payment.committed'
+            yield events[i]
+          }
         }
         if (script.error) throw script.error
       } catch (e) {

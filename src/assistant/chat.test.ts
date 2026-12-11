@@ -3,11 +3,22 @@ import { ZsError } from '@txnlab/zerosignal'
 
 import type {
   AssistantModel,
+  Charge,
   ChatMessage,
   Progress,
+  Tool,
   ToolAnswer,
   ToolLoopOptions,
 } from '../zs'
+import {
+  MODEL as TEST_MODEL,
+  call,
+  committed,
+  done,
+  fakeClient,
+  receipt,
+  text,
+} from '../zs/testing'
 import { MAX_HISTORY_EXCHANGES, createChat } from './chat'
 import type { ChatDeps } from './chat'
 
@@ -23,21 +34,32 @@ const MODEL: AssistantModel = {
   reasoning: false,
 }
 
+/** An answer whose payment is sent at once, at the cost it shows. */
 function answer(over: Partial<ToolAnswer> = {}): ToolAnswer {
+  const cost = over.cost === undefined ? 1200 : over.cost
+  const tokens =
+    over.tokens === undefined
+      ? { input: 100, output: 20, reasoning: 0 }
+      : over.tokens
   return {
     text: 'An answer.',
     citations: [],
     activity: [],
     lookups: [],
-    cost: 1200,
-    tokens: { input: 100, output: 20, reasoning: 0 },
+    cost,
+    tokens,
     ended: 'answered',
     truncated: false,
     empty: false,
     error: null,
-    settled: Promise.resolve(),
+    settled: Promise.resolve({ cost, tokens }),
     ...over,
   }
+}
+
+const CHARGE: Charge = {
+  cost: 1200,
+  tokens: { input: 100, output: 20, reasoning: 0 },
 }
 
 function deferred<T>() {
@@ -542,7 +564,7 @@ describe('clear', () => {
     const s = setup()
     await exchange(s, 'q1', answer({ text: 'a1' }))
     s.chat.clear()
-    expect(s.chat.get()).toEqual({ turns: [], busy: false })
+    expect(s.chat.get()).toMatchObject({ turns: [], busy: false })
     s.chat.send('q2')
     await s.settledChat()
     expect(contents(s.sent(1).messages).slice(1)).toEqual(['q2'])
@@ -556,7 +578,7 @@ describe('clear', () => {
     const oldOptions = s.sent(0)
     s.chat.clear()
     expect(oldOptions.signal?.aborted).toBe(true)
-    expect(s.chat.get()).toEqual({ turns: [], busy: false })
+    expect(s.chat.get()).toEqual({ turns: [], busy: false, paying: true })
 
     // Not busy: a new question can start at once.
     const fresh = deferred<ToolAnswer>()
@@ -625,13 +647,13 @@ describe('clear', () => {
 describe('onSettled', () => {
   it('is called once the payments are sent, and not before', async () => {
     const onSettled = vi.fn()
-    const settled = deferred<void>()
+    const settled = deferred<Charge>()
     const s = setup({ onSettled })
     await exchange(s, 'q', answer({ settled: settled.promise }))
     await Promise.resolve()
     expect(s.chat.get().busy).toBe(false)
     expect(onSettled).not.toHaveBeenCalled()
-    settled.resolve()
+    settled.resolve(CHARGE)
     await vi.waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
   })
 
@@ -662,7 +684,7 @@ describe('idle', () => {
 
   it('waits for the running answer, then for its payments', async () => {
     const held = deferred<ToolAnswer>()
-    const settled = deferred<void>()
+    const settled = deferred<Charge>()
     const s = setup()
     s.ask.mockImplementationOnce(() => held.promise)
     s.chat.send('q')
@@ -671,13 +693,13 @@ describe('idle', () => {
     held.resolve(answer({ settled: settled.promise }))
     await s.settledChat()
     expect(await isDone(idle)).toBe(false)
-    settled.resolve()
+    settled.resolve(CHARGE)
     expect(await isDone(idle)).toBe(true)
   })
 
   it('waits for a cleared answer to end and pay, which clear does not', async () => {
     const held = deferred<ToolAnswer>()
-    const settled = deferred<void>()
+    const settled = deferred<Charge>()
     const s = setup()
     s.ask.mockImplementationOnce(() => held.promise)
     s.chat.send('q')
@@ -687,12 +709,12 @@ describe('idle', () => {
     // After the abort the answer still reads for its receipt, then pays.
     held.resolve(answer({ ended: 'stopped', settled: settled.promise }))
     expect(await isDone(idle)).toBe(false)
-    settled.resolve()
+    settled.resolve(CHARGE)
     expect(await isDone(idle)).toBe(true)
   })
 
   it('waits for an answer that starts while it waits', async () => {
-    const firstPaid = deferred<void>()
+    const firstPaid = deferred<Charge>()
     const second = deferred<ToolAnswer>()
     const s = setup()
     s.ask.mockResolvedValueOnce(answer({ settled: firstPaid.promise }))
@@ -701,7 +723,7 @@ describe('idle', () => {
     const idle = s.chat.idle()
     await s.settledChat()
     s.chat.send('two')
-    firstPaid.resolve()
+    firstPaid.resolve(CHARGE)
     expect(await isDone(idle)).toBe(false)
     second.resolve(answer())
     expect(await isDone(idle)).toBe(true)
@@ -774,11 +796,146 @@ describe('state identity', () => {
     expect(listener).toHaveBeenCalledTimes(1)
     s.sent(0).onProgress?.({ status: 'waiting', text: '', activity: [] })
     expect(listener).toHaveBeenCalledTimes(2)
+    // Once as it finishes, and once more when its payment is sent.
     held.resolve(answer())
-    await s.settledChat()
-    expect(listener).toHaveBeenCalledTimes(3)
+    await vi.waitFor(() => expect(s.chat.get().paying).toBe(false))
+    expect(listener).toHaveBeenCalledTimes(4)
     off()
     s.chat.clear()
-    expect(listener).toHaveBeenCalledTimes(3)
+    expect(listener).toHaveBeenCalledTimes(4)
+  })
+})
+
+describe('stop, with the real answer loop', () => {
+  /** A chat over a fake Client whose one turn holds before event `at`. */
+  function live(
+    events: Parameters<typeof fakeClient>[0][number]['events'],
+    at: number,
+  ) {
+    const more = deferred<void>()
+    const fake = fakeClient([
+      { events, hold: { at, until: more.promise } },
+      { events: [committed(), text('next'), receipt(1), done()] },
+    ])
+    const onSettled = vi.fn()
+    const find: Tool = {
+      name: 'find',
+      description: 'Finds.',
+      parameters: { type: 'object' },
+      label: () => 'Find',
+      run: vi.fn(async () => 'found'),
+    }
+    const chat = createChat({
+      client: fake.client,
+      model: () => TEST_MODEL,
+      web: () => false,
+      tools: [find],
+      context: () => 'CONTEXT PACK',
+      onSettled,
+    })
+    /** Resolves once the turn's text so far is on screen. */
+    const showing = (t: string) =>
+      vi.waitFor(() => expect(chat.get().turns.at(-1)?.progress?.text).toBe(t))
+    return { ...fake, chat, more, onSettled, find, showing }
+  }
+
+  const paidTurn = () => [
+    committed(),
+    text('Half'),
+    call('c1', 'find', '{}'),
+    receipt(700),
+    done(),
+  ]
+
+  it('ends a paid answer at once, reads its stream to the end, then fills in its cost', async () => {
+    const t = live(paidTurn(), 2)
+    t.chat.send('q')
+    await t.showing('Half')
+    t.chat.stop()
+    await vi.waitFor(() => expect(t.chat.get().busy).toBe(false))
+    expect(t.signals[0]?.aborted).toBe(false)
+    const stopped = t.chat.get().turns[0]
+    expect(stopped.running).toBe(false)
+    expect(stopped.result).toMatchObject({
+      text: 'Half',
+      ended: 'stopped',
+      problem: 'Stopped.',
+      costMicroUsdc: null,
+      tokens: null,
+    })
+    expect(t.chat.get().paying).toBe(true)
+    expect(t.onSettled).not.toHaveBeenCalled()
+
+    t.more.resolve()
+    await vi.waitFor(() => expect(t.chat.get().paying).toBe(false))
+    const paid = t.chat.get().turns[0]
+    expect(paid.result).not.toBe(stopped.result)
+    expect(paid.result).toMatchObject({
+      text: 'Half',
+      ended: 'stopped',
+      costMicroUsdc: 700,
+      tokens: { input: 100, output: 10, reasoning: 0 },
+    })
+    expect(t.onSettled).toHaveBeenCalledTimes(1)
+    // The call that came in the background was not run, and no round followed.
+    expect(t.find.run).not.toHaveBeenCalled()
+    expect(t.sent).toHaveLength(1)
+  })
+
+  it('lets the next question go while the stopped one finishes', async () => {
+    const t = live(paidTurn(), 2)
+    t.chat.send('q1')
+    await t.showing('Half')
+    t.chat.stop()
+    await vi.waitFor(() => expect(t.chat.get().busy).toBe(false))
+    t.chat.send('q2')
+    await vi.waitFor(() => expect(t.sent).toHaveLength(2))
+    await vi.waitFor(() => expect(t.chat.get().busy).toBe(false))
+    expect(t.chat.get().turns[1].result?.text).toBe('next')
+    expect(t.chat.get().paying).toBe(true)
+    t.more.resolve()
+    await vi.waitFor(() => expect(t.chat.get().paying).toBe(false))
+    expect(t.chat.get().turns[0].result?.costMicroUsdc).toBe(700)
+  })
+
+  it('cancels an answer that has not paid yet', async () => {
+    const t = live(paidTurn(), 0)
+    t.chat.send('q')
+    await vi.waitFor(() => expect(t.signals).toHaveLength(1))
+    t.chat.stop()
+    expect(t.signals[0]?.aborted).toBe(true)
+    await vi.waitFor(() => expect(t.chat.get().busy).toBe(false))
+    expect(t.chat.get().turns[0].result).toMatchObject({
+      ended: 'stopped',
+      costMicroUsdc: 0,
+    })
+    t.more.resolve()
+    await vi.waitFor(() => expect(t.chat.get().paying).toBe(false))
+    expect(t.chat.get().turns[0].result?.costMicroUsdc).toBe(0)
+  })
+
+  it('clear empties the conversation at once, and the paid turn still finishes and pays', async () => {
+    const t = live(paidTurn(), 2)
+    t.chat.send('q')
+    await t.showing('Half')
+    t.chat.clear()
+    expect(t.chat.get()).toEqual({ turns: [], busy: false, paying: true })
+    expect(t.signals[0]?.aborted).toBe(false)
+    const idle = t.chat.idle()
+    t.more.resolve()
+    await idle
+    expect(t.chat.get()).toEqual({ turns: [], busy: false, paying: false })
+    expect(t.onSettled).toHaveBeenCalledTimes(1)
+  })
+
+  it('abort cuts the stream, for teardown', async () => {
+    const t = live(paidTurn(), 2)
+    t.chat.send('q')
+    await t.showing('Half')
+    t.chat.abort()
+    expect(t.signals[0]?.aborted).toBe(true)
+    t.more.resolve()
+    await t.chat.idle()
+    expect(t.chat.get().turns[0].result?.costMicroUsdc).toBeNull()
   })
 })

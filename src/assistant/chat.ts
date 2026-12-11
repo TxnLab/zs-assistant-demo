@@ -31,12 +31,16 @@ export interface ChatTurn {
   running: boolean
   /** While running: status, text so far, lookups so far. */
   progress: Progress | null
-  /** Once finished. */
+  /**
+   * Once finished. Replaced by a new object if the cost comes in later: an
+   * answer stopped after it paid is read to its end in the background.
+   */
   result: null | {
     /** Citations renumbered for display, one number per source. */
     text: string
     sources: Source[]
     activity: readonly Activity[]
+    /** Null while unknown, as a stopped answer's is until it is paid for. */
     costMicroUsdc: number | null
     tokens: Tokens | null
     ended: Ending
@@ -49,7 +53,13 @@ export interface ChatTurn {
 
 export interface ChatState {
   turns: readonly ChatTurn[]
+  /** An answer is running. False as soon as it is stopped. */
   busy: boolean
+  /**
+   * A turn this chat sent is still being read, or its payment is not sent
+   * yet: a stopped answer finishing in the background included.
+   */
+  paying: boolean
 }
 
 export interface Chat {
@@ -58,17 +68,26 @@ export interface Chat {
   subscribe(listener: () => void): () => void
   /** Ignored while an answer is running, or for a blank question. */
   send(question: string): void
-  /** Ends the running answer, which finishes with what had arrived. */
+  /**
+   * Ends the running answer at once, with what had arrived. A turn it had
+   * paid for is read to its end in the background and paid for (`paying`),
+   * and the answer's cost filled in then.
+   */
   stop(): void
   /** Stops, then empties the conversation. */
   clear(): void
   /**
-   * Resolves once no answer is running and the payments of every answer this
-   * chat started have been sent, the stopped and cleared ones included.
-   * Await it before `stopClient`: an answer just stopped is still reading
-   * for its receipt, which its payment needs. Never rejects.
+   * Resolves once nothing this chat sent is being read or paid for, the
+   * stopped and cleared answers included. Await it, as long as you can
+   * afford, before `stopClient`. Never rejects.
    */
   idle(): Promise<void>
+  /**
+   * Teardown only: stops, and cuts every stream still being read. A paid
+   * turn cut before its receipt is read holds one of the account's slots
+   * until its ticket lapses, which can be an hour.
+   */
+  abort(): void
 }
 
 export interface ChatDeps {
@@ -109,7 +128,10 @@ function problemOf(answer: ToolAnswer): string | null {
 }
 
 interface Running {
+  /** Stop: ends the answer. */
   controller: AbortController
+  /** Teardown: cuts its streams. */
+  cut: AbortController
   turnId: string
 }
 
@@ -121,7 +143,7 @@ interface Exchange {
 export function createChat(deps: ChatDeps): Chat {
   const ask = deps.ask ?? askWithTools
   const listeners = new Set<() => void>()
-  let state: ChatState = { turns: [], busy: false }
+  let state: ChatState = { turns: [], busy: false, paying: false }
   let history: Exchange[] = []
   let counter = 0
   // The answer under way. A callback from any other (one that `clear` ended)
@@ -129,6 +151,7 @@ export function createChat(deps: ChatDeps): Chat {
   let current: Running | null = null
   // Every answer not yet idle: still running, or its payments not yet sent.
   const working = new Set<Promise<void>>()
+  const runs = new Set<Running>()
 
   function setState(next: ChatState): void {
     state = next
@@ -145,6 +168,7 @@ export function createChat(deps: ChatDeps): Chat {
   function finish(id: string, result: NonNullable<ChatTurn['result']>): void {
     current = null
     setState({
+      ...state,
       busy: false,
       turns: state.turns.map((t) =>
         t.id === id ? { ...t, running: false, progress: null, result } : t,
@@ -171,6 +195,7 @@ export function createChat(deps: ChatDeps): Chat {
         tools: deps.tools,
         web,
         signal: me.controller.signal,
+        cut: me.cut.signal,
         onProgress: (progress) => {
           if (current === me) updateTurn(me.turnId, { progress })
         },
@@ -196,10 +221,21 @@ export function createChat(deps: ChatDeps): Chat {
       return
     }
 
-    // The payment goes out whether or not anyone is still watching.
-    const paid = answer.settled.then(() => deps.onSettled?.())
     if (current === me) showAnswer(question, me, answer)
-    await paid
+    // The payment goes out whether or not anyone is still watching. A turn
+    // stopped after it paid is still being read: its cost comes in here.
+    const { cost, tokens } = await answer.settled
+    const shown = state.turns.find((t) => t.id === me.turnId)?.result
+    if (
+      shown &&
+      (shown.costMicroUsdc !== cost ||
+        JSON.stringify(shown.tokens) !== JSON.stringify(tokens))
+    ) {
+      updateTurn(me.turnId, {
+        result: { ...shown, costMicroUsdc: cost, tokens },
+      })
+    }
+    deps.onSettled?.()
   }
 
   function showAnswer(question: string, me: Running, answer: ToolAnswer) {
@@ -244,14 +280,23 @@ export function createChat(deps: ChatDeps): Chat {
         progress: { status: 'finding-node', text: '', activity: [] },
         result: null,
       }
-      const me = { controller: new AbortController(), turnId: turn.id }
+      const me: Running = {
+        controller: new AbortController(),
+        cut: new AbortController(),
+        turnId: turn.id,
+      }
       current = me
-      setState({ turns: [...state.turns, turn], busy: true })
+      setState({ turns: [...state.turns, turn], busy: true, paying: true })
       const work = run(text, me).catch((err) => {
         console.error('The chat failed to finish an answer:', err)
       })
       working.add(work)
-      void work.then(() => working.delete(work))
+      runs.add(me)
+      void work.then(() => {
+        working.delete(work)
+        runs.delete(me)
+        if (working.size === 0) setState({ ...state, paying: false })
+      })
     },
     stop() {
       current?.controller.abort()
@@ -260,11 +305,17 @@ export function createChat(deps: ChatDeps): Chat {
       current?.controller.abort()
       current = null
       history = []
-      setState({ turns: [], busy: false })
+      setState({ ...state, turns: [], busy: false })
     },
     async idle() {
       // An answer may start while this waits: it is waited for too.
       while (working.size > 0) await Promise.all(working)
+    },
+    abort() {
+      for (const r of runs) {
+        r.controller.abort()
+        r.cut.abort()
+      }
     },
   }
 }

@@ -1,17 +1,31 @@
-import { ZsError } from '@txnlab/zerosignal'
+import { type TicketJournal, ZsError } from '@txnlab/zerosignal'
 
 import {
-  DEFAULT_TICKET_LIFE_MS,
-  REFUND_GRACE_MS,
+  LAPSE_ALLOWANCE_MS,
+  OPEN_LANDS_MS,
+  POLL_MS,
   SETTLE_WAIT_MS,
+  type SlotsChain,
+  SlotsHeldError,
   TicketSlots,
+  clientChain,
   delay,
+  heldUntil,
   isPoolFull,
   poolRetryWait,
-  refundHoldUntil,
+  readSlots,
   slotsFor,
 } from './slots'
-import { deferred } from './testing'
+import { deferred, emptyChain } from './testing'
+
+const sdk = vi.hoisted(() => ({
+  simulateEscrowReads: vi.fn(),
+  chainAlgod: vi.fn(() => ({ algod: true })),
+}))
+vi.mock('@txnlab/zerosignal', async (original) => ({
+  ...(await original<typeof import('@txnlab/zerosignal')>()),
+  ...sdk,
+}))
 
 /** Whether `p` has settled, after pending microtasks run. */
 async function isDone(p: Promise<unknown>): Promise<boolean> {
@@ -20,15 +34,32 @@ async function isDone(p: Promise<unknown>): Promise<boolean> {
     () => (done = true),
     () => (done = true),
   )
-  for (let i = 0; i < 10; i++) await Promise.resolve()
+  for (let i = 0; i < 20; i++) await Promise.resolve()
   return done
 }
 
-describe('TicketSlots', () => {
-  afterEach(() => vi.useRealTimers())
+/** A chain whose count is `open()` each time it is read. */
+function chainOf(open: () => number, freeAt: number | null = null) {
+  const chain = {
+    openTickets: vi.fn<SlotsChain['openTickets']>(async () => open()),
+    freeAt: vi.fn<SlotsChain['freeAt']>(async () => freeAt),
+  }
+  return chain satisfies SlotsChain
+}
 
+const never = () => new Promise<void>(() => {})
+
+beforeEach(() => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+})
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+describe('TicketSlots: this page’s own turns', () => {
   it('gives out as many slots as it has without waiting', async () => {
-    const slots = new TicketSlots(2)
+    const slots = new TicketSlots(2, emptyChain())
     expect(await isDone(slots.take())).toBe(true)
     expect(await isDone(slots.take())).toBe(true)
     expect(slots.held).toBe(2)
@@ -36,10 +67,10 @@ describe('TicketSlots', () => {
   })
 
   it('makes the next turn wait until a slot’s turn settles', async () => {
-    const slots = new TicketSlots(2)
+    const slots = new TicketSlots(2, emptyChain())
     const first = deferred()
     ;(await slots.take()).release(first.promise)
-    ;(await slots.take()).release(new Promise(() => {}))
+    ;(await slots.take()).release(never())
     const onWait = vi.fn()
     const third = slots.take(undefined, onWait)
     expect(await isDone(third)).toBe(false)
@@ -49,132 +80,391 @@ describe('TicketSlots', () => {
     expect(onWait).toHaveBeenCalledTimes(1)
   })
 
-  it('takes whichever slot frees first, not only the oldest', async () => {
-    const slots = new TicketSlots(2)
-    const second = deferred()
-    ;(await slots.take()).release(new Promise(() => {}))
-    ;(await slots.take()).release(second.promise)
-    const third = slots.take()
-    second.resolve()
-    expect(await isDone(third)).toBe(true)
-  })
-
-  it('counts a slot held while its turn runs, before release', async () => {
-    const slots = new TicketSlots(1)
-    const slot = await slots.take()
-    const next = slots.take()
-    expect(await isDone(next)).toBe(false)
-    slot.release(Promise.resolve())
-    expect(await isDone(next)).toBe(true)
-  })
-
   it('frees a slot whose settle rejects', async () => {
-    const slots = new TicketSlots(1)
+    const slots = new TicketSlots(1, emptyChain())
     ;(await slots.take()).release(Promise.reject(new Error('submit failed')))
     expect(await isDone(slots.take())).toBe(true)
   })
 
-  it('frees the slot of a turn that never paid, whose wait resolves at once', async () => {
-    const slots = new TicketSlots(1)
-    const onWait = vi.fn()
-    const settled = Promise.resolve({ settlement: { kind: '' } })
-    ;(await slots.take()).release(settled)
-    await settled
-    await slots.take(undefined, onWait)
-    expect(onWait).not.toHaveBeenCalled()
-  })
-
-  it('gives up on a stuck settle at SETTLE_WAIT_MS, not before', async () => {
+  it('gives up on a stuck settle SETTLE_WAIT_MS after the stream’s read ends, not after release', async () => {
     vi.useFakeTimers()
-    const slots = new TicketSlots(1)
-    ;(await slots.take()).release(new Promise(() => {}))
+    const slots = new TicketSlots(1, emptyChain())
+    const readEnd = deferred()
+    ;(await slots.take()).release(never(), readEnd.promise)
     const next = slots.take()
+    // A stopped turn still being read keeps its slot however long it takes.
+    await vi.advanceTimersByTimeAsync(3 * SETTLE_WAIT_MS)
+    expect(await isDone(next)).toBe(false)
+    readEnd.resolve()
     await vi.advanceTimersByTimeAsync(SETTLE_WAIT_MS - 1)
     expect(await isDone(next)).toBe(false)
-    await vi.advanceTimersByTimeAsync(1)
-    expect(await isDone(next)).toBe(true)
-    // The stuck one is dropped: the turn after does not wait for it again.
-    expect(slots.held).toBe(1)
-  })
-
-  it('gives up on two stuck settles at once, so two waiting turns both go', async () => {
-    vi.useFakeTimers()
-    const slots = new TicketSlots(2)
-    ;(await slots.take()).release(new Promise(() => {}))
-    ;(await slots.take()).release(new Promise(() => {}))
-    const a = slots.take()
-    const b = slots.take()
-    await vi.advanceTimersByTimeAsync(SETTLE_WAIT_MS - 1)
-    expect(await isDone(a)).toBe(false)
-    expect(await isDone(b)).toBe(false)
-    await vi.advanceTimersByTimeAsync(1)
-    expect(await isDone(a)).toBe(true)
-    expect(await isDone(b)).toBe(true)
-    expect(slots.held).toBe(2)
-  })
-
-  it('wakes every waiter when a stuck slot is given up on, and none takes a slot still held', async () => {
-    vi.useFakeTimers()
-    const slots = new TicketSlots(1)
-    ;(await slots.take()).release(new Promise(() => {}))
-    const a = slots.take()
-    await vi.advanceTimersByTimeAsync(10_000)
-    const b = slots.take()
-    await vi.advanceTimersByTimeAsync(SETTLE_WAIT_MS - 10_000)
-    expect(await isDone(a)).toBe(true)
-    // b saw the stuck slot go, and found a's turn holding the only one. Its
-    // turn is running, so b waits for it however long it takes.
-    await vi.advanceTimersByTimeAsync(10 * SETTLE_WAIT_MS)
-    expect(await isDone(b)).toBe(false)
-    expect(slots.held).toBe(1)
-    ;(await a).release(Promise.resolve())
-    expect(await isDone(b)).toBe(true)
-  })
-
-  it('holds a slot to its refund time, past SETTLE_WAIT_MS, then frees it', async () => {
-    vi.useFakeTimers()
-    const slots = new TicketSlots(1)
-    const until = Date.now() + 8 * 60_000
-    ;(await slots.take()).release(Promise.resolve(), until)
-    const next = slots.take()
-    await vi.advanceTimersByTimeAsync(8 * 60_000 - 1)
-    expect(await isDone(next)).toBe(false)
-    await vi.advanceTimersByTimeAsync(1)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
     expect(await isDone(next)).toBe(true)
   })
 
-  it('stops waiting when the signal aborts', async () => {
-    const slots = new TicketSlots(1)
-    ;(await slots.take()).release(new Promise(() => {}))
+  it('stops waiting when the signal aborts, holding nothing', async () => {
+    const slots = new TicketSlots(1, emptyChain())
+    ;(await slots.take()).release(never())
     const stop = new AbortController()
     const next = slots.take(stop.signal)
     stop.abort(new Error('stopped'))
     await expect(next).rejects.toThrow('stopped')
-    // The aborted take held nothing.
     expect(slots.held).toBe(1)
   })
 
   it('refuses at once when the signal has already aborted', async () => {
-    const slots = new TicketSlots(2)
+    const slots = new TicketSlots(2, emptyChain())
     await expect(
       slots.take(AbortSignal.abort(new Error('gone'))),
     ).rejects.toThrow('gone')
   })
 })
 
-describe('refundHoldUntil', () => {
-  afterEach(() => vi.useRealTimers())
-
-  it('is the ticket’s expiry plus the refund grace', () => {
-    const expires = new Date('2026-12-10T12:05:00Z')
-    expect(refundHoldUntil(expires)).toBe(expires.getTime() + REFUND_GRACE_MS)
+describe('TicketSlots: the chain', () => {
+  it('reads the chain once, and goes, when it has a slot free', async () => {
+    const chain = chainOf(() => 1)
+    const onWait = vi.fn()
+    const slot = new TicketSlots(2, chain).take(undefined, onWait)
+    expect(await isDone(slot)).toBe(true)
+    expect(chain.openTickets).toHaveBeenCalledTimes(1)
+    expect(onWait).not.toHaveBeenCalled()
   })
 
-  it('assumes a default ticket life from now when the expiry is unknown', () => {
-    vi.useFakeTimers({ now: new Date('2026-12-10T12:00:00Z') })
-    expect(refundHoldUntil(null)).toBe(
-      Date.now() + DEFAULT_TICKET_LIFE_MS + REFUND_GRACE_MS,
+  it('waits, reading every POLL_MS, while held tickets fill the pool, and goes once one lands', async () => {
+    vi.useFakeTimers()
+    const counts = [2, 2, 1]
+    const chain = chainOf(() => counts.shift() ?? 1)
+    const onWait = vi.fn()
+    const slot = new TicketSlots(2, chain).take(undefined, onWait)
+    expect(await isDone(slot)).toBe(false)
+    expect(onWait).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(await isDone(slot)).toBe(false)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(await isDone(slot)).toBe(true)
+    expect(chain.openTickets).toHaveBeenCalledTimes(3)
+    expect(onWait).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails with SlotsHeldError, the journal’s time in it, once the pool stays full for SETTLE_WAIT_MS', async () => {
+    vi.useFakeTimers()
+    const freeAt = Date.now() + 50 * 60_000
+    const slots = new TicketSlots(
+      2,
+      chainOf(() => 2, freeAt),
     )
+    const slot = slots.take()
+    const caught = slot.catch((e: unknown) => e)
+    await vi.advanceTimersByTimeAsync(SETTLE_WAIT_MS - 1)
+    expect(await isDone(slot)).toBe(false)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    const err = await caught
+    expect(err).toBeInstanceOf(SlotsHeldError)
+    expect((err as SlotsHeldError).freeAt).toBe(freeAt)
+    expect(slots.held).toBe(0)
+  })
+
+  it('asks the journal without the tickets of this page’s own live turns', async () => {
+    let open = 0
+    const chain = chainOf(() => open, 123)
+    const slots = new TicketSlots(2, chain)
+    const gone = await slots.take()
+    gone.paid('t-gone')
+    gone.release(Promise.resolve())
+    const live = await slots.take()
+    live.paid('t-live')
+    await Promise.resolve()
+    open = 2
+    expect((await slots.read()).freeAt).toBe(123)
+    expect(chain.freeAt).toHaveBeenLastCalledWith(new Set(['t-live']))
+  })
+
+  it('gives freeAt null when the journal can’t be read', async () => {
+    vi.useFakeTimers()
+    const chain = chainOf(() => 2)
+    chain.freeAt.mockRejectedValue(new Error('storage blocked'))
+    const slot = new TicketSlots(2, chain).take().catch((e: unknown) => e)
+    await vi.advanceTimersByTimeAsync(SETTLE_WAIT_MS + POLL_MS)
+    expect(((await slot) as SlotsHeldError).freeAt).toBeNull()
+  })
+
+  it('does not give up while a paid turn of this page’s is still being read', async () => {
+    vi.useFakeTimers()
+    let open = 2
+    const slots = new TicketSlots(
+      2,
+      chainOf(() => open),
+    )
+    // Through the gate earlier, when the chain had room.
+    open = 0
+    const reading = await slots.take()
+    reading.paid('t1')
+    const readEnd = deferred()
+    const settle = deferred()
+    reading.release(settle.promise, readEnd.promise)
+    open = 2
+    const next = slots.take()
+    await vi.advanceTimersByTimeAsync(3 * SETTLE_WAIT_MS)
+    expect(await isDone(next)).toBe(false)
+    readEnd.resolve()
+    settle.resolve()
+    open = 1
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await isDone(next)).toBe(true)
+  })
+
+  it('stops polling when the signal aborts, holding nothing', async () => {
+    vi.useFakeTimers()
+    const slots = new TicketSlots(
+      2,
+      chainOf(() => 2),
+    )
+    const stop = new AbortController()
+    const caught = slots.take(stop.signal).catch((e: unknown) => e)
+    await vi.advanceTimersByTimeAsync(POLL_MS / 2)
+    stop.abort(new Error('stopped'))
+    expect(((await caught) as Error).message).toBe('stopped')
+    expect(slots.held).toBe(0)
+  })
+
+  it('rejects with the Stop that lands during a read that then fails, holding nothing', async () => {
+    const stop = new AbortController()
+    const chain = chainOf(() => 0)
+    chain.openTickets.mockImplementation(async () => {
+      stop.abort(new Error('stopped'))
+      throw new Error('aborted read')
+    })
+    const slots = new TicketSlots(2, chain)
+    await expect(slots.take(stop.signal)).rejects.toThrow('stopped')
+    expect(slots.held).toBe(0)
+  })
+
+  it('lets one of two turns waiting at once take the last slot, and the other when it frees', async () => {
+    vi.useFakeTimers()
+    const slots = new TicketSlots(
+      2,
+      chainOf(() => 1),
+    )
+    const a = slots.take()
+    const b = slots.take()
+    await vi.advanceTimersByTimeAsync(0)
+    const done = [await isDone(a), await isDone(b)]
+    expect(done.filter(Boolean)).toHaveLength(1)
+    const [first, second] = done[0] ? [a, b] : [b, a]
+    ;(await first).release(Promise.resolve())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await isDone(second)).toBe(true)
+    await expect(second).resolves.toBeDefined()
+  })
+
+  describe('when the chain can’t be read', () => {
+    const failing = () => {
+      const chain = chainOf(() => 0)
+      chain.openTickets.mockRejectedValue(new Error('algod down'))
+      return chain
+    }
+
+    it('goes ahead, and says so', async () => {
+      expect(await isDone(new TicketSlots(2, failing()).take())).toBe(true)
+      expect(console.warn).toHaveBeenCalled()
+    })
+
+    it('still caps this page’s turns at the account’s slots', async () => {
+      vi.useFakeTimers()
+      const slots = new TicketSlots(2, failing())
+      const first = await slots.take()
+      await slots.take()
+      const third = slots.take()
+      await vi.advanceTimersByTimeAsync(3 * SETTLE_WAIT_MS)
+      expect(await isDone(third)).toBe(false)
+      first.release(Promise.resolve())
+      await vi.advanceTimersByTimeAsync(0)
+      expect(await isDone(third)).toBe(true)
+    })
+  })
+
+  it('counts its own turn that has not paid, which the chain can’t show yet', async () => {
+    vi.useFakeTimers()
+    const slots = new TicketSlots(
+      2,
+      chainOf(() => 1),
+    )
+    const first = await slots.take()
+    const second = slots.take()
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(await isDone(second)).toBe(false)
+    first.release(Promise.resolve())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await isDone(second)).toBe(true)
+  })
+
+  it('counts its own turn that paid within OPEN_LANDS_MS, and not after, when the chain does', async () => {
+    vi.useFakeTimers()
+    const slots = new TicketSlots(
+      2,
+      chainOf(() => 1),
+    )
+    const first = await slots.take()
+    first.paid('t1')
+    const second = slots.take()
+    await vi.advanceTimersByTimeAsync(OPEN_LANDS_MS - POLL_MS)
+    expect(await isDone(second)).toBe(false)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(await isDone(second)).toBe(true)
+  })
+
+  it('sends the next round as soon as the last one’s settle is sent, not a poll later', async () => {
+    vi.useFakeTimers()
+    const slots = new TicketSlots(
+      2,
+      chainOf(() => 1),
+    )
+    const last = await slots.take()
+    last.paid('t1')
+    const settle = deferred()
+    last.release(settle.promise)
+    const next = slots.take()
+    expect(await isDone(next)).toBe(false)
+    settle.resolve()
+    expect(await isDone(next)).toBe(true)
+  })
+})
+
+describe('heldUntil', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z')
+  const at = (min: number) => now + min * 60_000
+  const row = (
+    ticketId: string,
+    expiresAt: number,
+    status: 'open' | 'settle_pending' = 'open',
+  ) => ({ ticketId, status, expiresAt })
+
+  it('is the first open row’s expiry plus the lapse allowance', () => {
+    expect(heldUntil([row('a', at(50)), row('b', at(20))], now)).toBe(
+      at(20) + LAPSE_ALLOWANCE_MS,
+    )
+  })
+
+  it('leaves out settling rows, this page’s live tickets, and times past', () => {
+    expect(
+      heldUntil(
+        [
+          row('settling', at(5), 'settle_pending'),
+          row('mine', at(10)),
+          row('past', at(-20)),
+          row('held', at(30)),
+        ],
+        now,
+        new Set(['mine']),
+      ),
+    ).toBe(at(30) + LAPSE_ALLOWANCE_MS)
+    expect(heldUntil([row('past', at(-20))], now)).toBeNull()
+    expect(heldUntil([], now)).toBeNull()
+  })
+})
+
+describe('clientChain', () => {
+  const network = { key: 'mainnet', escrowAppId: 3_000n }
+  const clientWith = (journal?: Partial<TicketJournal>) =>
+    ({
+      config: {
+        signer: { address: 'PAYER' },
+        network,
+        stores: { journal },
+      },
+    }) as unknown as Parameters<typeof clientChain>[0]
+
+  it('reads the open tickets from the escrow’s payerDeposit, for the payer', async () => {
+    sdk.simulateEscrowReads.mockResolvedValueOnce({
+      values: [[700_000n, 2n]],
+      round: 1n,
+    })
+    const signal = new AbortController().signal
+    expect(await clientChain(clientWith()).openTickets(signal)).toBe(2)
+    expect(sdk.simulateEscrowReads).toHaveBeenCalledWith(
+      { algod: true },
+      3_000n,
+      [{ method: 'payerDeposit', args: ['PAYER'], accounts: ['PAYER'] }],
+      expect.objectContaining({ signal }),
+    )
+  })
+
+  it.each([
+    ['a lone number', [2n]],
+    ['three values', [700_000n, 2n, 1n]],
+    ['a count that is not a uint', [700_000n, '2']],
+    ['a balance that is not a uint', [700_000, 2n]],
+    ['no tuple', 2n],
+  ])('fails on %s, never counting it', async (_what, value) => {
+    sdk.simulateEscrowReads.mockResolvedValueOnce({
+      values: [value],
+      round: 1n,
+    })
+    await expect(clientChain(clientWith()).openTickets()).rejects.toThrow(
+      'payerDeposit did not answer',
+    )
+  })
+
+  it('reads freeAt from the Client’s journal, for its payer and network', async () => {
+    vi.useFakeTimers({ now: Date.parse('2026-12-10T12:00:00Z') })
+    const expiresAt = Date.now() + 60 * 60_000
+    const list = vi.fn(async () => [
+      { ticketId: 'held', status: 'open', expiresAt },
+      { ticketId: 'mine', status: 'open', expiresAt: expiresAt - 30 * 60_000 },
+    ])
+    const chain = clientChain(
+      clientWith({ list } as unknown as Partial<TicketJournal>),
+    )
+    expect(await chain.freeAt(new Set(['mine']))).toBe(
+      expiresAt + LAPSE_ALLOWANCE_MS,
+    )
+    expect(list).toHaveBeenCalledWith('PAYER', network)
+  })
+})
+
+describe('readSlots', () => {
+  const clientWith = (size: number, chain: SlotsChain) => {
+    const client = { config: { concurrentSlots: size } } as Parameters<
+      typeof slotsFor
+    >[0]
+    slotsFor(client, chain)
+    return client
+  }
+
+  it('says the size and the chain’s count, and no time while a slot is free', async () => {
+    expect(
+      await readSlots(
+        clientWith(
+          2,
+          chainOf(() => 1, 123),
+        ),
+      ),
+    ).toEqual({
+      size: 2,
+      open: 1,
+      freeAt: null,
+    })
+  })
+
+  it('says when a slot frees once every slot is held', async () => {
+    expect(
+      await readSlots(
+        clientWith(
+          2,
+          chainOf(() => 2, 123),
+        ),
+      ),
+    ).toEqual({
+      size: 2,
+      open: 2,
+      freeAt: 123,
+    })
+  })
+
+  it('rejects when the chain can’t be read', async () => {
+    const chain = chainOf(() => 0)
+    chain.openTickets.mockRejectedValue(new Error('algod down'))
+    await expect(readSlots(clientWith(2, chain))).rejects.toThrow('algod down')
   })
 })
 
@@ -183,7 +473,7 @@ describe('slotsFor', () => {
     const client = { config: { concurrentSlots: 1 } } as Parameters<
       typeof slotsFor
     >[0]
-    expect(slotsFor(client)).toBe(slotsFor(client))
+    expect(slotsFor(client, emptyChain())).toBe(slotsFor(client))
     await slotsFor(client).take()
     expect(await isDone(slotsFor(client).take())).toBe(false)
   })

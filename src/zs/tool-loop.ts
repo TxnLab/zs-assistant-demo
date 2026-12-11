@@ -6,10 +6,12 @@
 import type { Client } from '@txnlab/zerosignal'
 
 import { type Citation, withoutCitations } from './citations'
+import { untilAborted } from './slots'
 import { ask } from './turn'
 import type {
   Activity,
   AskOptions,
+  Charge,
   ChatMessage,
   Status,
   Tokens,
@@ -48,7 +50,8 @@ export interface Lookup {
  * - `answered`: the model answered.
  * - `round-limit`: it was still looking things up after MAX_ROUNDS and was
  *   made to answer.
- * - `stopped`: the signal aborted.
+ * - `stopped`: the signal aborted (Stop). A round that had paid may still be
+ *   read to its end in the background: `settled` gives its cost.
  * - `failed`: a turn failed; `error` says why.
  */
 export type Ending = 'answered' | 'round-limit' | 'stopped' | 'failed'
@@ -59,7 +62,10 @@ export interface ToolAnswer {
   citations: Citation[]
   activity: Activity[]
   lookups: Lookup[]
-  /** Every round's cost in microUSDC; null when a paid round's is unknown. */
+  /**
+   * Every round's cost in microUSDC; null when a paid round's is unknown,
+   * as a stopped round's is until `settled`.
+   */
   cost: number | null
   /** Summed over the rounds that have a receipt; null when none has. */
   tokens: Tokens | null
@@ -69,8 +75,11 @@ export interface ToolAnswer {
   /** No round wrote any text. */
   empty: boolean
   error: unknown
-  /** Resolves once every round's payment is sent. Never rejects. */
-  settled: Promise<void>
+  /**
+   * Resolves once every round's payment is sent, with what they cost in all.
+   * Never rejects.
+   */
+  settled: Promise<Charge>
 }
 
 export interface ToolLoopOptions extends Omit<
@@ -109,28 +118,14 @@ function parseArgs(json: string): Record<string, unknown> | null {
   }
 }
 
-/** Why a tool threw, on one line, for the model. */
+/**
+ * Why a tool threw, on one line, for the model. Long enough for a refusal
+ * that lists what is allowed; cut only to bound a runaway message.
+ */
 function reason(err: unknown): string {
   const text = err instanceof Error ? err.message || err.name : String(err)
   const line = text.replace(/\s+/g, ' ').trim()
-  return line.length > 200 ? `${line.slice(0, 199)}…` : line
-}
-
-/**
- * Settles with `p`, or rejects as soon as `signal` aborts, so Stop is
- * immediate even when a tool ignores its signal. Such a tool runs on in the
- * background, and its result is dropped.
- */
-function untilAborted<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return p
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason)
-    if (signal.aborted) return onAbort()
-    signal.addEventListener('abort', onAbort, { once: true })
-    p.then(resolve, reject).finally(() =>
-      signal.removeEventListener('abort', onAbort),
-    )
-  })
+  return line.length > 500 ? `${line.slice(0, 499)}…` : line
 }
 
 /**
@@ -150,7 +145,7 @@ export async function askWithTools(
   const activity: Activity[] = []
   const lookups: Lookup[] = []
   const citations: Citation[] = []
-  const settles: Promise<void>[] = []
+  const settles: Promise<Charge>[] = []
   let textBefore = ''
   let cost: number | null = 0
   let tokens: Tokens | null = null
@@ -199,7 +194,15 @@ export async function askWithTools(
       truncated: answer.truncated,
       empty: !error && !text,
       error,
-      settled: Promise.all(settles).then(() => {}),
+      settled: Promise.all(settles).then((charges) =>
+        charges.reduce(
+          (all, c) => ({
+            cost: addCost(all.cost, c.cost),
+            tokens: addTokens(all.tokens, c.tokens),
+          }),
+          { cost: 0, tokens: null },
+        ),
+      ),
     })
 
     if (answer.error) {
@@ -239,7 +242,10 @@ export async function askWithTools(
       return `Not run: at most ${MAX_CALLS_PER_ROUND} calls in one round. Ask again for the ones you still need.`
     }
     const args = parseArgs(json)
-    if (!args) return 'Not run: the arguments were not a JSON object.'
+    if (!args) {
+      console.warn(`Tool ${name} not run: arguments not a JSON object:`, json)
+      return 'Not run: the arguments were not a JSON object.'
+    }
 
     let label = name
     const i = activity.length
@@ -258,6 +264,8 @@ export async function askWithTools(
     } catch (err) {
       set('failed')
       lookups.push({ name, label, args, ok: false })
+      // A refusal of the model's arguments lands here too: logged with the
+      // arguments, so a developer can see what the model sent.
       if (!signal?.aborted) console.warn(`Tool ${name} failed:`, args, err)
       return `The tool failed: ${reason(err)}`
     }

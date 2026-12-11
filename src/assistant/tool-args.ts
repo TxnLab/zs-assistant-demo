@@ -1,7 +1,8 @@
 /**
  * Reading the arguments the model sent to a tool. The model fills them in, so
  * none is trusted: each tool's arguments are read once, here, into typed
- * values, or refused with a sentence telling the model what to fix.
+ * values, or refused with BadArguments, whose message tells the model what to
+ * fix. The tool loop hands that message to the model and logs the call.
  */
 import { CATEGORIES } from '../data'
 import type { Category, TransactionFilter } from '../data'
@@ -9,7 +10,9 @@ import type { Category, TransactionFilter } from '../data'
 export type Args = Record<string, unknown>
 
 /** What the model got wrong, in words it can act on. Never reaches the user. */
-export class BadArguments extends Error {}
+export class BadArguments extends Error {
+  name = 'BadArguments'
+}
 
 function bad(message: string): never {
   throw new BadArguments(`Not run: ${message}`)
@@ -73,8 +76,22 @@ function readDay(args: Args, key: string): string | undefined {
   return bad(`${key} must be a real date like 2026-11-30; got ${shown(v)}.`)
 }
 
+/**
+ * A dollar amount the model wrote as text: "1", "1.00", "$1.00", "1,200.50".
+ * Some models send numbers as strings whatever the schema says. Anything
+ * else, a sign or a word included, is not plainly a number.
+ */
+const DOLLARS_TEXT = /^\$?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$/
+
+/** A whole number the model wrote as text: "5". */
+const WHOLE_TEXT = /^\d+$/
+
 /** Dollars to whole cents, refusing anything that is not exactly cents. */
-function dollarsToCents(v: unknown, key: string): number {
+function dollarsToCents(raw: unknown, key: string): number {
+  const v =
+    typeof raw === 'string' && DOLLARS_TEXT.test(raw.trim())
+      ? Number(raw.trim().replace(/[$,]/g, ''))
+      : raw
   if (typeof v !== 'number' || !Number.isFinite(v)) {
     return bad(
       `${key} must be a number of dollars, like 29.99; got ${shown(v)}.`,
@@ -137,7 +154,11 @@ export function searchArgs(args: Args): {
   const sort =
     SORTS.find((s) => s === sortArg) ??
     bad(`sort must be one of ${SORTS.join(', ')}; got ${shown(sortArg)}.`)
-  const limit = args.limit ?? DEFAULT_LIMIT
+  const rawLimit = args.limit ?? DEFAULT_LIMIT
+  const limit =
+    typeof rawLimit === 'string' && WHOLE_TEXT.test(rawLimit.trim())
+      ? Number(rawLimit.trim())
+      : rawLimit
   if (
     typeof limit !== 'number' ||
     !Number.isInteger(limit) ||

@@ -19,16 +19,17 @@ import {
 import { admitsNode, maxOutputFor } from './models'
 import {
   POOL_RETRIES,
+  type Slot,
   delay,
   isPoolFull,
   poolRetryWait,
-  refundHoldUntil,
   slotsFor,
 } from './slots'
 import type {
   Activity,
   Answer,
   AskOptions,
+  Charge,
   ChatMessage,
   Status,
   Tokens,
@@ -116,6 +117,7 @@ export function webActivityLabel(
 
 /** An answer with nothing in it yet. */
 function answerOf(parts: Partial<Answer>): Answer {
+  const charge: Charge = { cost: parts.cost ?? 0, tokens: parts.tokens ?? null }
   return {
     text: '',
     citations: [],
@@ -128,7 +130,7 @@ function answerOf(parts: Partial<Answer>): Answer {
     empty: false,
     violated: false,
     error: null,
-    settled: Promise.resolve(),
+    settled: Promise.resolve(charge),
     ...parts,
   }
 }
@@ -150,16 +152,25 @@ export async function ask(client: Client, opts: AskOptions): Promise<Answer> {
     } catch (err) {
       return answerOf({ error: err })
     }
-    const { answer, holdUntil } = await askOnce(client, opts)
-    slot.release(answer.settled, holdUntil)
-    // The one error sent again, and the one paid error that is. A pool-full
-    // refusal of an open the node submitted comes back with `paid: true`,
-    // since the SDK can't see whether the open landed; the refusal is the
-    // node's word that it did not. The SDK still watches that ticket and
-    // refunds it if it did. The retries are bounded by POOL_RETRIES, and
-    // each ticket by the spend cap. Any other error, paid or not, ends the
-    // answer here: once a turn may have paid, sending it again could pay
-    // twice.
+    let answer: Answer
+    let readEnd: Promise<void> | undefined
+    try {
+      ;({ answer, readEnd } = await askOnce(client, opts, slot))
+    } catch (err) {
+      // Only building the request can throw, before anything is sent. The
+      // slot must go back all the same.
+      answer = answerOf({ error: err })
+    }
+    slot.release(answer.settled, readEnd)
+    // The one error sent again, and the one paid error that is. The gate
+    // read the chain before this turn, but that read can be a round behind
+    // the pool. A pool-full refusal of an open the node submitted comes back
+    // with `paid: true`, since the SDK can't see whether the open landed; the
+    // refusal is the node's word that it did not. The SDK still watches that
+    // ticket and refunds it if it did. The retries are bounded by
+    // POOL_RETRIES, and each ticket by the spend cap. Any other error, paid
+    // or not, ends the answer here: once a turn may have paid, sending it
+    // again could pay twice.
     if (!isPoolFull(answer.error) || attempt >= POOL_RETRIES) return answer
     try {
       await delay(poolRetryWait(answer.error), opts.signal)
@@ -176,11 +187,14 @@ function costOf(ev: Extract<Event, { type: 'receipt.verified' }>) {
   return charged + Math.floor((charged * ev.feeBps) / 10_000)
 }
 
+/** One turn, and the end of its stream's read, which can outlast the answer. */
 async function askOnce(
   client: Client,
   opts: AskOptions,
-): Promise<{ answer: Answer; holdUntil?: number }> {
+  slot: Slot,
+): Promise<{ answer: Answer; readEnd: Promise<void> }> {
   const { model, tools = [], web = false, toolChoice = 'auto' } = opts
+  const { signal: stop, cut } = opts
   const allTools = [
     ...tools.map((t) => ({
       type: 'function',
@@ -218,8 +232,6 @@ async function askOnce(
   const calls = new Map<string, ToolCall>()
   let webActivity: Activity[] = []
   let paid = false
-  let expiresAt: Date | null = null
-  let settleSent = false
   let cost: number | null = 0
   let tokens: Tokens | null = null
   let reasoningTokens = 0
@@ -227,8 +239,11 @@ async function askOnce(
   let doneEmpty = false
   let violated = false
   let error: unknown = null
+  // The answer on screen has ended (Stop): the stream may still be read.
+  let ended = false
 
   const report = () => {
+    if (ended) return
     // The listener is the UI's. Its failure must not stop the turn being
     // read, or its receipt would go unread and its ticket unsettled.
     try {
@@ -242,109 +257,165 @@ async function askOnce(
     }
   }
 
-  let turn: Stream | undefined
-  try {
-    // Builds the turn and sends nothing: it runs as its events are read.
-    turn = client.stream(request, opts.signal)
-    report()
-    for await (const ev of turn.events()) {
-      switch (ev.type) {
-        case 'reserve.succeeded':
-          expiresAt = ev.expiresAt
-          break
-        case 'payment.committed':
-          paid = true
-          status = 'waiting'
-          report()
-          break
-        case 'delta.reasoning':
-          reasoning += ev.delta
-          if (status !== 'thinking') {
-            status = 'thinking'
-            report()
-          }
-          break
-        case 'delta.text':
-          if (text && ev.itemId !== textItem && !text.endsWith('\n\n')) {
-            text += '\n\n'
-          }
-          textItem = ev.itemId
-          text += ev.delta
-          status = 'answering'
-          report()
-          break
-        case 'annotation.added':
-          numbered.push(parseCitation(ev.annotation))
-          break
-        case 'delta.tool_call': {
-          const key = ev.callId || ev.itemId
-          const call = calls.get(key) ?? {
-            id: ev.callId,
-            type: 'function' as const,
-            function: { name: ev.name, arguments: '' },
-          }
-          call.id ||= ev.callId
-          call.function.name ||= ev.name
-          call.function.arguments += ev.argumentsDelta
-          calls.set(key, call)
-          break
-        }
-        case 'tool.status': {
-          const id = ev.callId || ev.itemId
-          const done = ev.state === 'completed'
-          const activity: Activity = {
-            id,
-            kind: 'web',
-            state: done ? 'done' : 'running',
-            ...webActivityLabel(ev.name, done, ev.action),
-          }
-          const i = webActivity.findIndex((a) => a.id === id)
-          webActivity =
-            i === -1
-              ? [...webActivity, activity]
-              : webActivity.map((a, n) => (n === i ? activity : a))
-          report()
-          break
-        }
-        case 'usage':
-          reasoningTokens = ev.reasoningTokens
-          break
-        case 'receipt.verified':
-          cost = costOf(ev)
-          tokens = {
-            input: ev.receipt.actual_input_count,
-            output: ev.receipt.actual_output_count,
-            reasoning: reasoningTokens,
-          }
-          break
-        case 'receipt.violated':
-          violated = true
-          break
-        case 'settle.submitted':
-          settleSent = true
-          break
-        case 'done':
-          truncated =
-            ev.finishReason === 'length' ||
-            ev.incompleteReason === 'max_output_tokens'
-          doneEmpty = ev.empty
-          break
-      }
+  // The stream's own signal. `cut` aborts it; Stop does only before payment.
+  const stream = new AbortController()
+  const onCut = () => stream.abort(cut?.reason)
+  let onStop = () => {}
+  const stopped = new Promise<void>((resolve) => {
+    onStop = () => {
+      // Here Stop and the stream part ways. A turn the SDK has not reported
+      // paid is cancelled. A paid one is read to its end in the
+      // background. Cancelled, it would end without a verified receipt, so
+      // the page could not settle it: the node would post its claim alone,
+      // and the ticket would hold one of the account's slots until it
+      // lapses, which can be an hour (`slots.ts`). Read to its end, it costs
+      // the rest of its answer, bounded by the turn's output limit (usually a
+      // fraction of a cent, never more than the ticket set aside), and
+      // settles in seconds.
+      if (!paid) stream.abort(stop?.reason)
+      resolve()
     }
-  } catch (err) {
-    error = turn?.err ?? err
-    if (!opts.signal?.aborted) console.warn('ZeroSignal turn failed:', error)
-  }
-  paid ||= isZsError(error) && error.paid
+  })
+  if (cut?.aborted) onCut()
+  cut?.addEventListener('abort', onCut, { once: true })
+  if (stop?.aborted) onStop()
+  stop?.addEventListener('abort', onStop, { once: true })
+
+  let turn: Stream | undefined
+  const read = (async () => {
+    try {
+      // Builds the turn and sends nothing: it runs as its events are read.
+      turn = client.stream(request, stream.signal)
+      report()
+      for await (const ev of turn.events()) {
+        switch (ev.type) {
+          case 'payment.committed':
+            // An empty openTxId is a free turn that opened nothing.
+            if (ev.openTxId !== '') {
+              paid = true
+              slot.paid(ev.ticketId)
+            }
+            status = 'waiting'
+            report()
+            break
+          case 'delta.reasoning':
+            reasoning += ev.delta
+            if (status !== 'thinking') {
+              status = 'thinking'
+              report()
+            }
+            break
+          case 'delta.text':
+            if (text && ev.itemId !== textItem && !text.endsWith('\n\n')) {
+              text += '\n\n'
+            }
+            textItem = ev.itemId
+            text += ev.delta
+            status = 'answering'
+            report()
+            break
+          case 'annotation.added':
+            numbered.push(parseCitation(ev.annotation))
+            break
+          case 'delta.tool_call': {
+            const key = ev.callId || ev.itemId
+            const call = calls.get(key) ?? {
+              id: ev.callId,
+              type: 'function' as const,
+              function: { name: ev.name, arguments: '' },
+            }
+            call.id ||= ev.callId
+            call.function.name ||= ev.name
+            call.function.arguments += ev.argumentsDelta
+            calls.set(key, call)
+            break
+          }
+          case 'tool.status': {
+            const id = ev.callId || ev.itemId
+            const done = ev.state === 'completed'
+            const activity: Activity = {
+              id,
+              kind: 'web',
+              state: done ? 'done' : 'running',
+              ...webActivityLabel(ev.name, done, ev.action),
+            }
+            const i = webActivity.findIndex((a) => a.id === id)
+            webActivity =
+              i === -1
+                ? [...webActivity, activity]
+                : webActivity.map((a, n) => (n === i ? activity : a))
+            report()
+            break
+          }
+          case 'usage':
+            reasoningTokens = ev.reasoningTokens
+            break
+          case 'receipt.verified':
+            cost = costOf(ev)
+            tokens = {
+              input: ev.receipt.actual_input_count,
+              output: ev.receipt.actual_output_count,
+              reasoning: reasoningTokens,
+            }
+            break
+          case 'receipt.violated':
+            violated = true
+            break
+          case 'done':
+            truncated =
+              ev.finishReason === 'length' ||
+              ev.incompleteReason === 'max_output_tokens'
+            doneEmpty = ev.empty
+            break
+        }
+      }
+    } catch (err) {
+      error = turn?.err ?? err
+      if (!stream.signal.aborted) console.warn('ZeroSignal turn failed:', error)
+    } finally {
+      stop?.removeEventListener('abort', onStop)
+      cut?.removeEventListener('abort', onCut)
+    }
+    paid ||= isZsError(error) && error.paid
+  })()
+
   // Paid with no verified receipt: what it cost is the escrow's to settle.
-  if (paid && tokens === null) cost = null
-  // A ticket with nothing to settle it holds its pool slot until the SDK
-  // refunds it, past its expiry. A pool-full open never landed, so holds
-  // nothing.
-  const holdUntil =
-    paid && tokens === null && !settleSent && !isPoolFull(error)
-      ? refundHoldUntil(expiresAt)
-      : undefined
+  // A pool-full refusal comes with `paid: true`, since the SDK can't see
+  // whether the open landed, but the refusal is the node's word that it did
+  // not: nothing was charged (and the SDK refunds the ticket if it did).
+  const charge = (): Charge => ({
+    cost: paid && tokens === null && !isPoolFull(error) ? null : cost,
+    tokens,
+  })
+  const settled = read
+    // wait() rejects for a turn whose events were never read.
+    .then(() => turn?.wait())
+    .then(
+      () => {},
+      () => {},
+    )
+    .then(charge)
+
+  const byStop = await Promise.race([
+    read.then(() => false),
+    stopped.then(() => true),
+  ])
+  if (byStop) {
+    ended = true
+    const answer = answerOf({
+      text: linkCitations(text, numbered),
+      citations: numbered.filter((c): c is Citation => c !== null),
+      reasoning,
+      web: webActivity,
+      // Known once the stream is read to its end: `settled` says.
+      cost: paid ? null : 0,
+      violated,
+      error: stop?.reason,
+      settled,
+    })
+    return { answer, readEnd: read }
+  }
+
   const toolCalls = [...calls.values()].filter((c) => c.id && c.function.name)
   const answer = answerOf({
     text: linkCitations(text, numbered),
@@ -352,19 +423,14 @@ async function askOnce(
     reasoning,
     toolCalls,
     web: webActivity,
-    cost,
-    tokens,
+    ...charge(),
     truncated,
     empty: !error && toolCalls.length === 0 && (doneEmpty || !text.trim()),
     violated,
     error,
-    // wait() rejects for a turn whose events were never read.
-    settled: (turn?.wait() ?? Promise.resolve()).then(
-      () => {},
-      () => {},
-    ),
+    settled,
   })
-  return { answer, holdUntil }
+  return { answer, readEnd: read }
 }
 
 /**

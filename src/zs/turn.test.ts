@@ -1,6 +1,12 @@
 import { ZsError } from '@txnlab/zerosignal'
 
-import { POOL_RETRIES, REFUND_GRACE_MS } from './slots'
+import {
+  OPEN_LANDS_MS,
+  POOL_RETRIES,
+  POLL_MS,
+  SETTLE_WAIT_MS,
+  SlotsHeldError,
+} from './slots'
 import {
   MODEL,
   call,
@@ -13,8 +19,6 @@ import {
   poolFull,
   reasoning,
   receipt,
-  reserved,
-  settleSent,
   text,
   usage,
   webStatus,
@@ -321,25 +325,256 @@ describe('ask', () => {
     const answer = await ask(client, { model: MODEL, messages })
     expect(answer.error).toBe(boom)
     expect(answer.text).toBe('so far')
-    await expect(answer.settled).resolves.toBeUndefined()
+    await expect(answer.settled).resolves.toEqual({ cost: 0, tokens: null })
   })
 
-  it('stops mid-stream when the signal aborts, keeping what arrived', async () => {
-    const stop = new AbortController()
+  it('counts a turn paid only when its open has a transaction id', async () => {
+    const broke = new ZsError({
+      kind: 'interrupted',
+      code: 'stream_interrupted',
+      message: '',
+    })
     const { client } = fakeClient([
       {
-        events: [committed(), text('One. '), text('Two.'), receipt(5), done()],
+        events: [
+          { type: 'payment.committed', ticketId: 't', openTxId: '' } as never,
+          text('free'),
+        ],
+        error: broke,
       },
     ])
-    const answer = await ask(client, {
-      model: MODEL,
-      messages,
-      signal: stop.signal,
-      onProgress: (p) => p.text && stop.abort(),
+    expect((await ask(client, { model: MODEL, messages })).cost).toBe(0)
+  })
+
+  it('hands the gate the turn’s payment, so a paid ticket stops counting once it has landed', async () => {
+    vi.useFakeTimers()
+    // The chain shows the first turn's ticket, whose settle never returns.
+    const { client, sent } = fakeClient(
+      [{ ...paidAnswer('1'), settle: new Promise(() => {}) }, paidAnswer('2')],
+      2,
+      { openTickets: async () => 1, freeAt: async () => null },
+    )
+    await ask(client, { model: MODEL, messages })
+    // A second ticket would not fit beside it and the first turn too, until
+    // the first is known to be on chain.
+    const second = ask(client, { model: MODEL, messages })
+    await vi.advanceTimersByTimeAsync(OPEN_LANDS_MS - POLL_MS)
+    expect(sent).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(sent).toHaveLength(2)
+    expect((await second).text).toBe('2')
+  })
+
+  describe('Stop', () => {
+    it('that lands before the turn is built cancels it unsent', async () => {
+      const stop = new AbortController()
+      const { client, signals } = fakeClient([paidAnswer('no')], 2, {
+        // The gate's read returns as Stop lands.
+        openTickets: async () => {
+          stop.abort()
+          return 0
+        },
+        freeAt: async () => null,
+      })
+      const answer = await ask(client, {
+        model: MODEL,
+        messages,
+        signal: stop.signal,
+      })
+      expect(signals[0]?.aborted).toBe(true)
+      expect(answer.error).toBe(stop.signal.reason)
+      expect(answer.cost).toBe(0)
     })
-    expect(answer.text).toBe('One. ')
-    expect((answer.error as ZsError).kind).toBe('interrupted')
-    expect(console.warn).not.toHaveBeenCalled()
+
+    it('an already-cut signal cuts the stream from the start', async () => {
+      const { client, signals } = fakeClient([paidAnswer('no')])
+      const answer = await ask(client, {
+        model: MODEL,
+        messages,
+        cut: AbortSignal.abort(),
+      })
+      expect(signals[0]?.aborted).toBe(true)
+      expect(answer.text).toBe('')
+      expect(answer.error).toBeInstanceOf(ZsError)
+    })
+
+    it('twice, then a third question while both are read, waits for them rather than failing', async () => {
+      vi.useFakeTimers()
+      let open = 0
+      const moreA = deferred()
+      const moreB = deferred()
+      const stopped = (more: Promise<void>) => ({
+        events: [committed(), text('Half'), receipt(5), done()],
+        hold: { at: 2, until: more },
+      })
+      const { client, sent } = fakeClient(
+        [stopped(moreA.promise), stopped(moreB.promise), paidAnswer('third')],
+        2,
+        { openTickets: async () => open, freeAt: async () => Date.now() + 3e6 },
+      )
+      const stopAndAsk = async () => {
+        const stop = new AbortController()
+        const pending = ask(client, {
+          model: MODEL,
+          messages,
+          signal: stop.signal,
+          onProgress: (p) => p.text && stop.abort(),
+        })
+        await vi.advanceTimersByTimeAsync(OPEN_LANDS_MS)
+        return pending
+      }
+      await stopAndAsk()
+      open = 1
+      await stopAndAsk()
+      open = 2
+      expect(sent).toHaveLength(2)
+
+      const third = ask(client, { model: MODEL, messages })
+      await vi.advanceTimersByTimeAsync(3 * SETTLE_WAIT_MS)
+      expect(sent).toHaveLength(2)
+      // Not failed: both stopped turns are still being read.
+      let failed = false
+      void third.then((a) => (failed = a.error !== null))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(failed).toBe(false)
+
+      // A's stream ends; it settles; its ticket closes.
+      moreA.resolve()
+      open = 1
+      await vi.advanceTimersByTimeAsync(POLL_MS)
+      const answer = await third
+      expect(answer.error).toBeNull()
+      expect(answer.text).toBe('third')
+      moreB.resolve()
+    })
+
+    it('after payment ends the answer at once and reads the paid stream to its end', async () => {
+      const stop = new AbortController()
+      const more = deferred()
+      const { client, signals } = fakeClient([
+        {
+          events: [
+            committed(),
+            text('One. '),
+            text('Two.'),
+            receipt(5),
+            done(),
+          ],
+          hold: { at: 2, until: more.promise },
+        },
+      ])
+      const progress = vi.fn()
+      const pending = ask(client, {
+        model: MODEL,
+        messages,
+        signal: stop.signal,
+        onProgress: progress,
+      })
+      await vi.waitFor(() =>
+        expect(progress).toHaveBeenLastCalledWith(
+          expect.objectContaining({ text: 'One. ' }),
+        ),
+      )
+      stop.abort()
+      // The stream is still held, and the answer is back.
+      const answer = await pending
+      expect(answer.text).toBe('One. ')
+      expect(answer.error).toBe(stop.signal.reason)
+      expect(answer.cost).toBeNull()
+      expect(answer.toolCalls).toEqual([])
+      expect(signals[0]?.aborted).toBe(false)
+      const calls = progress.mock.calls.length
+      more.resolve()
+      expect(await answer.settled).toEqual({
+        cost: 5,
+        tokens: { input: 100, output: 10, reasoning: 0 },
+      })
+      // Nothing more is shown for an answer that ended.
+      expect(progress).toHaveBeenCalledTimes(calls)
+      expect(console.warn).not.toHaveBeenCalled()
+    })
+
+    it('before payment cancels the stream: nothing is at stake', async () => {
+      const stop = new AbortController()
+      const go = deferred()
+      const { client, signals } = fakeClient([
+        {
+          events: [committed(), text('x'), receipt(5), done()],
+          hold: { at: 0, until: go.promise },
+        },
+      ])
+      const pending = ask(client, {
+        model: MODEL,
+        messages,
+        signal: stop.signal,
+      })
+      await vi.waitFor(() => expect(signals).toHaveLength(1))
+      stop.abort()
+      expect(signals[0]?.aborted).toBe(true)
+      const answer = await pending
+      expect(answer.cost).toBe(0)
+      expect(answer.text).toBe('')
+      go.resolve()
+      expect(await answer.settled).toEqual({ cost: 0, tokens: null })
+      expect(console.warn).not.toHaveBeenCalled()
+    })
+
+    it('keeps the slot until the stopped turn’s payment is sent', async () => {
+      const stop = new AbortController()
+      const more = deferred()
+      const { client, sent } = fakeClient(
+        [
+          {
+            events: [committed(), text('Half'), receipt(5), done()],
+            hold: { at: 2, until: more.promise },
+          },
+          paidAnswer('next'),
+        ],
+        1,
+      )
+      await ask(client, {
+        model: MODEL,
+        messages,
+        signal: stop.signal,
+        onProgress: (p) => p.text && stop.abort(),
+      })
+      const statuses: string[] = []
+      const next = ask(client, {
+        model: MODEL,
+        messages,
+        onProgress: (p) => statuses.push(p.status),
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      expect(sent).toHaveLength(1)
+      expect(statuses).toEqual(['settling'])
+      more.resolve()
+      expect((await next).text).toBe('next')
+    })
+
+    it('cut aborts the stream even once paid', async () => {
+      const stop = new AbortController()
+      const cut = new AbortController()
+      const more = deferred()
+      const { client, signals } = fakeClient([
+        {
+          events: [committed(), text('Half'), receipt(5), done()],
+          hold: { at: 2, until: more.promise },
+        },
+      ])
+      const answer = await ask(client, {
+        model: MODEL,
+        messages,
+        signal: stop.signal,
+        cut: cut.signal,
+        onProgress: (p) => p.text && stop.abort(),
+      })
+      expect(signals[0]?.aborted).toBe(false)
+      cut.abort()
+      expect(signals[0]?.aborted).toBe(true)
+      more.resolve()
+      // Cut before its receipt: what it cost is the escrow's to settle.
+      expect(await answer.settled).toEqual({ cost: null, tokens: null })
+    })
   })
 
   describe('when every ticket slot is held', () => {
@@ -367,6 +602,17 @@ describe('ask', () => {
       const answer = await ask(client, { model: MODEL, messages })
       expect(sent).toHaveLength(POOL_RETRIES + 1)
       expect((answer.error as ZsError).code).toBe('mbr_pool_exhausted')
+    })
+
+    it('costs nothing, though the refusal says paid, even after payment.committed', async () => {
+      const turns = Array.from({ length: POOL_RETRIES + 1 }, () => ({
+        events: [committed()],
+        error: poolFull(1),
+      }))
+      const { client } = fakeClient(turns)
+      const answer = await ask(client, { model: MODEL, messages })
+      expect(answer.cost).toBe(0)
+      expect(await answer.settled).toEqual({ cost: 0, tokens: null })
     })
 
     it('succeeds on the last retry', async () => {
@@ -449,104 +695,35 @@ describe('ask', () => {
       expect(sent).toHaveLength(3)
     })
 
-    describe('a paid turn with no receipt', () => {
-      const broke = () =>
-        new ZsError({
-          kind: 'interrupted',
-          code: 'stream_interrupted',
-          message: '',
-          paid: true,
-        })
-
-      it('holds its slot until its ticket can have been refunded', async () => {
-        vi.useFakeTimers({ now: new Date('2026-12-10T12:00:00Z') })
-        const expires = new Date('2026-12-10T12:05:00Z')
-        const { client, sent } = fakeClient(
-          [
-            {
-              events: [reserved(expires), committed(), text('half')],
-              error: broke(),
-            },
-            paidAnswer('next'),
-          ],
-          1,
-        )
-        const first = await ask(client, { model: MODEL, messages })
-        expect(first.cost).toBeNull()
-        const statuses: string[] = []
-        const next = ask(client, {
-          model: MODEL,
-          messages,
-          onProgress: (p) => statuses.push(p.status),
-        })
-        // Past the 30 s a stuck settle is given up after: there is no settle.
-        const holdMs = expires.getTime() + REFUND_GRACE_MS - Date.now()
-        await vi.advanceTimersByTimeAsync(holdMs - 1)
-        expect(sent).toHaveLength(1)
-        expect(statuses).toEqual(['settling'])
-        await vi.advanceTimersByTimeAsync(1)
-        expect((await next).text).toBe('next')
-        expect(sent).toHaveLength(2)
+    it('fails with SlotsHeldError, sending nothing, when earlier tickets hold every slot on chain', async () => {
+      vi.useFakeTimers()
+      const freeAt = Date.now() + 3_600_000
+      const { client, sent } = fakeClient([paidAnswer('no')], 2, {
+        openTickets: async () => 2,
+        freeAt: async () => freeAt,
       })
-
-      it('holds it the same when the error alone says it paid', async () => {
-        vi.useFakeTimers({ now: new Date('2026-12-10T12:00:00Z') })
-        const expires = new Date('2026-12-10T12:05:00Z')
-        const { client, sent } = fakeClient(
-          [{ events: [reserved(expires)], error: broke() }, paidAnswer('n')],
-          1,
-        )
-        await ask(client, { model: MODEL, messages })
-        const next = ask(client, { model: MODEL, messages })
-        await vi.advanceTimersByTimeAsync(5 * 60_000 + REFUND_GRACE_MS - 1)
-        expect(sent).toHaveLength(1)
-        await vi.advanceTimersByTimeAsync(1)
-        expect((await next).text).toBe('n')
+      const statuses: string[] = []
+      const pending = ask(client, {
+        model: MODEL,
+        messages,
+        onProgress: (p) => statuses.push(p.status),
       })
+      await vi.advanceTimersByTimeAsync(SETTLE_WAIT_MS + POLL_MS)
+      const answer = await pending
+      expect(answer.error).toBeInstanceOf(SlotsHeldError)
+      expect((answer.error as SlotsHeldError).freeAt).toBe(freeAt)
+      expect(answer.cost).toBe(0)
+      expect(statuses).toEqual(['settling'])
+      expect(sent).toHaveLength(0)
+    })
 
-      it('does not hold it once a settle was sent, or for a turn that never paid', async () => {
-        const refused = new ZsError({
-          kind: 'no_route',
-          code: 'no_operator',
-          message: '',
-        })
-        const { client, sent } = fakeClient(
-          [
-            {
-              events: [reserved(new Date()), committed(), settleSent()],
-              error: broke(),
-            },
-            { error: refused },
-            paidAnswer('third'),
-          ],
-          1,
-        )
-        await ask(client, { model: MODEL, messages })
-        await ask(client, { model: MODEL, messages })
-        expect((await ask(client, { model: MODEL, messages })).text).toBe(
-          'third',
-        )
-        expect(sent).toHaveLength(3)
+    it('goes ahead when the chain says a slot is free, whatever an earlier page did', async () => {
+      const { client, sent } = fakeClient([paidAnswer('yes')], 2, {
+        openTickets: async () => 1,
+        freeAt: async () => null,
       })
-
-      it('does not hold it for a pool-full open, which arrives paid after payment.committed', async () => {
-        vi.useFakeTimers()
-        const { client, sent } = fakeClient(
-          [
-            {
-              events: [reserved(new Date(Date.now() + 300_000)), committed()],
-              error: poolFull(2000),
-            },
-            paidAnswer('ok'),
-          ],
-          1,
-        )
-        const pending = ask(client, { model: MODEL, messages })
-        await vi.advanceTimersByTimeAsync(2000)
-        const answer = await pending
-        expect(sent).toHaveLength(2)
-        expect(answer.text).toBe('ok')
-      })
+      expect((await ask(client, { model: MODEL, messages })).text).toBe('yes')
+      expect(sent).toHaveLength(1)
     })
 
     it('returns the abort, unsent, when stopped while waiting for a slot', async () => {

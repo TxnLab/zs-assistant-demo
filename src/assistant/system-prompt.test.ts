@@ -40,4 +40,13 @@ describe('systemMessage', () => {
     // Page reads are not offered (`turn.ts`), so not described either.
     expect(WEB_NOTE_ON).not.toContain('zs_web_read')
   })
+
+  it('tells the model to make an asked-for change by calling the tool', () => {
+    // A weak model listed the rows it was asked to file, and explained a
+    // budget it never set.
+    expect(TOOLS_NOTE).toContain('make it by calling the tool in this answer')
+    expect(TOOLS_NOTE).toContain(
+      'Describing what you would do is not doing it.',
+    )
+  })
 })

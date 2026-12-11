@@ -18,8 +18,9 @@ export interface Tool {
   label(args: Record<string, unknown>): string
   /**
    * The result for the model, as text. A throw is told to the model as a
-   * failure. A tool that changes the app's data asks the user first, inside
-   * `run`: nothing times it out, and `signal` aborts it.
+   * failure, with its message, and logged: throw to refuse arguments the
+   * model got wrong. A tool that changes the app's data asks the user first,
+   * inside `run`: nothing times it out, and `signal` aborts it.
    */
   run(args: Record<string, unknown>, signal?: AbortSignal): Promise<string>
 }
@@ -76,6 +77,14 @@ export interface Tokens {
   reasoning: number
 }
 
+/** What a turn cost, once its payment is sent. */
+export interface Charge {
+  /** As `Answer.cost`. */
+  cost: number | null
+  /** As `Answer.tokens`. */
+  tokens: Tokens | null
+}
+
 export interface Answer {
   /** The answer, its `[N]` web citations linked to their sources. */
   text: string
@@ -102,10 +111,13 @@ export interface Answer {
   /** Why the turn failed, or null. What arrived before it is kept. */
   error: unknown
   /**
-   * Resolves once the turn's payment is sent (at once if it never paid).
-   * Never rejects. The balance is worth reading again after it.
+   * Resolves once the turn's payment is sent (at once if it never paid),
+   * with what it cost. For an answer stopped after it paid, that is once the
+   * stream has been read to its end in the background, and the cost is the
+   * receipt's, where `cost` above is still null. Never rejects. The balance
+   * is worth reading again after it.
    */
-  settled: Promise<void>
+  settled: Promise<Charge>
 }
 
 export interface AskOptions {
@@ -120,7 +132,19 @@ export interface AskOptions {
   web?: boolean
   /** 'none': the model must answer now. Tools are still described, since the conversation calls them. */
   toolChoice?: 'auto' | 'none'
+  /**
+   * Stop: ends the answer at once, with what had arrived. A turn not yet paid
+   * is cancelled; a paid one is read to its end in the background, so its
+   * receipt is checked and its ticket settled (`turn.ts`). No further round
+   * or tool starts, and a running tool is aborted.
+   */
   signal?: AbortSignal
-  /** Called with a new object each time something changes. */
+  /**
+   * Cuts the stream itself, paid or not. For teardown only: a paid turn cut
+   * before its receipt is read holds one of the account's slots until its
+   * ticket lapses, which can be an hour (`slots.ts`).
+   */
+  cut?: AbortSignal
+  /** Called with a new object each time something changes, until it ends. */
   onProgress?: (progress: TurnProgress) => void
 }

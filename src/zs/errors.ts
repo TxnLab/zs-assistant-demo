@@ -7,6 +7,7 @@ import {
 } from '@txnlab/zerosignal'
 
 import { AccountInUseError, MAX_TICKET_MICRO_USDC } from './client'
+import { SlotsHeldError } from './slots'
 
 const AGAIN = 'Try again in a moment.'
 
@@ -28,6 +29,7 @@ export function errorLine(
   if (err instanceof AccountInUseError) {
     return 'The assistant is open in another tab of this browser. Close that tab, or use the assistant there.'
   }
+  if (err instanceof SlotsHeldError) return slotsHeldLine(err.freeAt)
   if (!isZsError(err)) {
     // An abort signal's reason, from a page or from the runtime.
     if ((err as { name?: unknown } | null)?.name === 'AbortError') {
@@ -49,9 +51,9 @@ function zsLine(err: ZsError): string {
     case 'canceled':
       return 'Stopped.'
     case 'mbr_pool_exhausted':
-      // A paid answer with no receipt holds its slot until its ticket is
-      // refunded, minutes after it ends (`slots.ts`).
-      return 'Earlier answers’ payments are still being settled or returned, which can take a few minutes, and the app’s account can have two open at a time. Try again shortly.'
+      // The gate found a slot free on chain, and the pool refused anyway,
+      // through every retry: a settle still landing (`slots.ts`).
+      return 'Earlier answers’ payments are still being settled, and the app’s account can have only two open at a time. Try again in a minute.'
     case 'no_tee_capacity':
       // `admitsNode` refused every node serving the model: free, priced far
       // above the rest, or without the tools the turn sends.
@@ -90,4 +92,16 @@ function zsLine(err: ZsError): string {
     default:
       return `Something went wrong. ${AGAIN}`
   }
+}
+
+/**
+ * Every slot held by an earlier answer that was cut off before its receipt
+ * was read: its ticket lapses to the node at its deadline (`slots.ts`).
+ */
+function slotsHeldLine(freeAt: number | null): string {
+  const until =
+    freeAt === null
+      ? 'for up to an hour'
+      : `until about ${new Date(freeAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+  return `Earlier answers were cut off before they could be paid for, so the app’s account can’t take another yet: its slots are held ${until}. They free themselves; nothing is needed from you.`
 }

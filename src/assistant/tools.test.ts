@@ -8,6 +8,7 @@ import {
 } from '../data'
 import type { Budget, Category, Transaction } from '../data'
 import { createApprovals } from './approvals'
+import { BadArguments } from './tool-args'
 import { spendingTools } from './tools'
 
 const NOW = new Date(2026, 11, 10)
@@ -74,9 +75,16 @@ const lines = (text: string) => text.split('\n')
 /** The rows of a result: everything after its header line. */
 const body = (text: string) => lines(text).slice(1)
 const count = (text: string, part: string) => text.split(part).length - 1
-const notRun = (text: string, why: RegExp) => {
-  expect(text.startsWith('Not run: ')).toBe(true)
-  expect(text).toMatch(why)
+/** The call is refused: it throws a message for the model, and runs nothing. */
+async function refused(result: Promise<string>, why: RegExp) {
+  const err: unknown = await result.then(
+    (text) => new Error(`ran, and answered: ${text}`),
+    (e: unknown) => e,
+  )
+  expect(err).toBeInstanceOf(BadArguments)
+  const message = (err as Error).message
+  expect(message.startsWith('Not run: ')).toBe(true)
+  expect(message).toMatch(why)
 }
 
 describe('the tool list', () => {
@@ -319,17 +327,20 @@ describe('search_transactions', () => {
         /min_amount is more than max_amount/,
       ],
       [{ min_amount: -1 }, /min_amount can't be negative/],
-      [{ max_amount: '20' }, /max_amount must be a number of dollars/],
+      [{ max_amount: 'twenty' }, /max_amount must be a number of dollars/],
+      [{ max_amount: '20 dollars' }, /max_amount must be a number of dollars/],
       [{ min_amount: 1.005 }, /more than 2 decimal places/],
       [{ sort: 'random' }, /sort must be one of newest, oldest, largest/],
       [{ limit: 0 }, /limit must be a whole number from 1 to 50/],
       [{ limit: 51 }, /limit must be a whole number from 1 to 50/],
       [{ limit: 2.5 }, /limit must be a whole number/],
-      [{ limit: '5' }, /limit must be a whole number/],
+      [{ limit: '5.0' }, /limit must be a whole number/],
+      [{ limit: 'five' }, /limit must be a whole number/],
+      [{ limit: '51' }, /limit must be a whole number from 1 to 50/],
       [{ limit: -3 }, /limit must be a whole number/],
     ])('%j', async (args, why) => {
       const { run } = build()
-      notRun(await run('search_transactions', args), why)
+      await refused(run('search_transactions', args), why)
     })
 
     it('accepts a range of a single day, and an amount range of one value', async () => {
@@ -341,6 +352,21 @@ describe('search_transactions', () => {
         max_amount: 38.47,
       })
       expect(lines(out)[0]).toMatch(/^2 transactions matched/)
+    })
+
+    it('reads amounts and a limit the model wrote as text', async () => {
+      const { run } = build()
+      const asNumbers = await run('search_transactions', {
+        min_amount: 38.47,
+        max_amount: 1200,
+        limit: 5,
+      })
+      const asText = await run('search_transactions', {
+        min_amount: '$38.47',
+        max_amount: '1,200.00',
+        limit: '5',
+      })
+      expect(asText).toBe(asNumbers)
     })
   })
 
@@ -485,7 +511,7 @@ describe('spending_summary', () => {
     ],
   ])('rejects %j', async (args, why) => {
     const { run } = build()
-    notRun(await run('spending_summary', args), why)
+    await refused(run('spending_summary', args), why)
   })
 })
 
@@ -557,7 +583,7 @@ describe('find_duplicate_charges', () => {
     [{ from: '2026-12-02', to: '2026-12-01' }, /is after to/],
   ])('rejects %j', async (args, why) => {
     const { run } = build()
-    notRun(await run('find_duplicate_charges', args), why)
+    await refused(run('find_duplicate_charges', args), why)
   })
 })
 
@@ -852,11 +878,11 @@ describe('set_category', () => {
       `Done: ${filed} transactions filed under Other.`,
     )
 
-    const tooMany = await run('set_category', {
+    const tooMany = run('set_category', {
       transaction_ids: Array.from({ length: 101 }, (_, i) => `t${i}`),
       category: 'Dining',
     })
-    notRun(tooMany, /has 101 ids; the most is 100/)
+    await refused(tooMany, /has 101 ids; the most is 100/)
     expect(approvals.get()).toEqual([])
   })
 
@@ -880,7 +906,7 @@ describe('set_category', () => {
     [{ transaction_ids: ['t0001'], category: null }, /category is required/],
   ])('rejects %j without asking', async (args, why) => {
     const { approvals, run } = build()
-    notRun(await run('set_category', args), why)
+    await refused(run('set_category', args), why)
     expect(approvals.get()).toEqual([])
   })
 
@@ -1036,7 +1062,16 @@ describe('set_budget', () => {
       [-0, 0],
       [1_000_000, 100_000_000],
       [999_999.99, 99_999_999],
-    ])('%s dollars is %s cents', async (dollars, cents) => {
+      // Some models send numbers as text.
+      ['1', 100],
+      ['1.00', 100],
+      ['$1.00', 100],
+      [' $1 ', 100],
+      ['29.99', 2999],
+      ['1,200.50', 120_050],
+      ['$1,000,000', 100_000_000],
+      ['0', 0],
+    ])('%j dollars is %s cents', async (dollars, cents) => {
       const { store, tool, decide } = build()
       const result = tool('set_budget').run({
         category: 'Health',
@@ -1064,7 +1099,20 @@ describe('set_budget', () => {
       [-300, /can't be negative/],
       [1_000_000.01, /can't be more than \$1,000,000/],
       [1e15, /can't be more than/],
-      ['300', /must be a number of dollars/],
+      [
+        'three hundred',
+        /must be a number of dollars, like 29.99; got "three hundred"/,
+      ],
+      ['-300', /must be a number of dollars/],
+      ['$-300', /must be a number of dollars/],
+      ['300 USD', /must be a number of dollars/],
+      ['1,20', /must be a number of dollars/],
+      ['1,2000', /must be a number of dollars/],
+      ['1.', /must be a number of dollars/],
+      ['.5', /must be a number of dollars/],
+      ['', /must be a number of dollars/],
+      ['19.999', /more than 2 decimal places/],
+      ['1000000.01', /can't be more than \$1,000,000/],
       [true, /must be a number of dollars/],
       [{}, /must be a number of dollars/],
       [[300], /must be a number of dollars/],
@@ -1073,8 +1121,8 @@ describe('set_budget', () => {
     ])('%j', async (amount, why) => {
       const { approvals, store, run } = build()
       const before = store.get()
-      notRun(
-        await run('set_budget', { category: 'Health', monthly_amount: amount }),
+      await refused(
+        run('set_budget', { category: 'Health', monthly_amount: amount }),
         why,
       )
       expect(approvals.get()).toEqual([])
@@ -1092,7 +1140,7 @@ describe('set_budget', () => {
     [{ category: 'Dining' }, /monthly_amount is required: dollars, or null/],
   ])('rejects %j', async (args, why) => {
     const { approvals, run } = build()
-    notRun(await run('set_budget', args), why)
+    await refused(run('set_budget', args), why)
     expect(approvals.get()).toEqual([])
   })
 

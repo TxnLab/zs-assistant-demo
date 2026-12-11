@@ -216,6 +216,10 @@ describe('askWithTools', () => {
         'Not run: the arguments were not a JSON object.',
       ])
       expect(find.run).not.toHaveBeenCalled()
+      expect(console.warn).toHaveBeenCalledWith(
+        'Tool find not run: arguments not a JSON object:',
+        '{"q":',
+      )
     })
 
     it('the tool throws', async () => {
@@ -230,6 +234,26 @@ describe('askWithTools', () => {
       expect(answer.lookups[0].ok).toBe(false)
       expect(answer.activity[0].state).toBe('failed')
       expect(answer.text).toBe('ok')
+    })
+
+    it('the tool refuses its arguments: failed, logged with them, the reason whole', async () => {
+      const why = `Not run: category must be one of ${'Category, '.repeat(20)}or uncategorised; got "Pets".`
+      const refusal = new Error(why)
+      const find = tool('find', async () => {
+        throw refusal
+      })
+      const { outputs, answer } = await resultsFor(
+        [['c1', 'find', '{"category":"Pets"}']],
+        [find],
+      )
+      expect(outputs).toEqual([`The tool failed: ${why}`])
+      expect(answer.lookups[0]).toMatchObject({ ok: false })
+      expect(answer.activity[0].state).toBe('failed')
+      expect(console.warn).toHaveBeenCalledWith(
+        'Tool find failed:',
+        { category: 'Pets' },
+        refusal,
+      )
     })
 
     it(`a round calls more than ${MAX_CALLS_PER_ROUND}`, async () => {
@@ -387,8 +411,46 @@ describe('askWithTools', () => {
     })
     expect(answer.ended).toBe('stopped')
     expect(answer.text).toBe('Checking.\n\nHalf')
-    // The second round paid and has no receipt.
+    // The second round paid and has no receipt yet, nor ever will.
     expect(answer.cost).toBeNull()
+    expect((await answer.settled).cost).toBeNull()
+  })
+
+  it('stops a paid round at once, reads it to its end in the background, and starts nothing it asked for', async () => {
+    const stop = new AbortController()
+    const more = deferred()
+    const find = tool('find')
+    const { client, sent, signals } = fakeClient([
+      {
+        events: [
+          committed(),
+          text('Let me'),
+          call('c1', 'find', '{}'),
+          receipt(300),
+          done(),
+        ],
+        hold: { at: 2, until: more.promise },
+      },
+      paidAnswer('never'),
+    ])
+    const answer = await askWithTools(client, {
+      model: MODEL,
+      messages,
+      tools: [find],
+      signal: stop.signal,
+      onProgress: (p) => p.text && stop.abort(),
+    })
+    expect(answer.ended).toBe('stopped')
+    expect(answer.text).toBe('Let me')
+    expect(answer.cost).toBeNull()
+    expect(signals[0]?.aborted).toBe(false)
+    more.resolve()
+    expect(await answer.settled).toEqual({
+      cost: 300,
+      tokens: { input: 100, output: 10, reasoning: 0 },
+    })
+    expect(find.run).not.toHaveBeenCalled()
+    expect(sent).toHaveLength(1)
   })
 
   it('ends on a failed turn, with what it had', async () => {
@@ -411,6 +473,16 @@ describe('askWithTools', () => {
     // The failed round never paid.
     expect(answer.cost).toBe(100)
     expect(answer.empty).toBe(false)
+  })
+
+  it('settles with no tokens when no round had a receipt', async () => {
+    const { client } = fakeClient([{ events: [text('Free.'), done()] }])
+    const answer = await askWithTools(client, {
+      model: MODEL,
+      messages,
+      tools: [tool('find')],
+    })
+    expect(await answer.settled).toEqual({ cost: 0, tokens: null })
   })
 
   it('sums cost as unknown once any paid round’s is', async () => {
@@ -510,6 +582,9 @@ describe('askWithTools', () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(settled).toBe(false)
     second.resolve()
-    await answer.settled
+    expect(await answer.settled).toEqual({
+      cost: 2000,
+      tokens: { input: 200, output: 20, reasoning: 0 },
+    })
   })
 })

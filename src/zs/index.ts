@@ -47,11 +47,14 @@ export {
 } from './models'
 export {
   POOL_RETRIES,
-  REFUND_GRACE_MS,
   SETTLE_WAIT_MS,
   type Slot,
+  type SlotsChain,
+  SlotsHeldError,
+  type SlotsReading,
   TicketSlots,
   isPoolFull,
+  readSlots,
   slotsFor,
 } from './slots'
 export {
@@ -69,6 +72,7 @@ export type {
   Activity,
   Answer,
   AskOptions,
+  Charge,
   ChatMessage,
   Status,
   Tokens,

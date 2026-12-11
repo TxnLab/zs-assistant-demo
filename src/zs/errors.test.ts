@@ -2,6 +2,7 @@ import { ProviderError, ZsError, type ZsErrorInit } from '@txnlab/zerosignal'
 
 import { AccountInUseError } from './client'
 import { errorLine } from './errors'
+import { SlotsHeldError } from './slots'
 
 const zs = (init: Partial<ZsErrorInit> & Pick<ZsErrorInit, 'kind'>) =>
   new ZsError({ code: '', message: '', ...init })
@@ -15,9 +16,33 @@ describe('errorLine', () => {
 
   it('says earlier payments are still being settled for mbr_pool_exhausted, without promising seconds', () => {
     const line = errorLine(zs({ kind: 'busy', code: 'mbr_pool_exhausted' }))
-    expect(line).toMatch(/still being settled or returned/)
-    expect(line).toMatch(/a few minutes/)
+    expect(line).toMatch(/still being settled/)
+    expect(line).toMatch(/in a minute/)
     expect(line).not.toMatch(/seconds/)
+  })
+
+  describe('when earlier tickets hold every slot', () => {
+    it('says why, until about when, and that nothing is needed', () => {
+      const freeAt = new Date(2026, 11, 10, 15, 42).getTime()
+      const time = new Date(freeAt).toLocaleTimeString([], {
+        hour: 'numeric',
+        minute: '2-digit',
+      })
+      const line = errorLine(new SlotsHeldError(freeAt))
+      expect(line).toMatch(
+        /^Earlier answers were cut off before they could be paid for/,
+      )
+      expect(line).toContain(`held until about ${time}.`)
+      expect(line).toMatch(
+        /They free themselves; nothing is needed from you\.$/,
+      )
+    })
+
+    it('says up to an hour when the journal can’t tell', () => {
+      expect(errorLine(new SlotsHeldError(null))).toContain(
+        'held for up to an hour.',
+      )
+    })
   })
 
   it('names the per-answer cap for spend_cap, and the free refusal too', () => {

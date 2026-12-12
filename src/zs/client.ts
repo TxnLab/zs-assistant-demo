@@ -74,7 +74,7 @@ export function toAppAccount(
  * and charges what was used, usually a cent or less. This is a backstop for
  * something wild, such as a runaway conversation or a node priced far above
  * its peers, not a budget: what the account holds is the budget. It is low
- * enough that two tickets at the cap fit in a modestly funded account.
+ * enough that a few tickets at the cap fit in a modestly funded account.
  */
 export const MAX_TICKET_MICRO_USDC = 250_000
 
@@ -190,7 +190,7 @@ export async function startClient(
         // Signs as the app account. The key never leaves this page.
         signer: connectSigner(account.seed),
         network: { network: account.network },
-        // The account's pool is funded for two tickets. Without this the
+        // The account's pool is funded for its ticket slots. Without this the
         // Client would try to fund more from an account that holds only a
         // fee float.
         ...CONNECT_CLIENT_CONFIG,

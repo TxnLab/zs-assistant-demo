@@ -38,9 +38,9 @@ describe('errorLine', () => {
       )
     })
 
-    it('says up to an hour when the journal can’t tell', () => {
+    it('says until the tickets expire when the journal can’t tell', () => {
       expect(errorLine(new SlotsHeldError(null))).toContain(
-        'held for up to an hour.',
+        'held until their tickets expire.',
       )
     })
   })

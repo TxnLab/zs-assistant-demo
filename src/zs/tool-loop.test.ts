@@ -546,7 +546,7 @@ describe('askWithTools', () => {
     expect(answer.citations).toEqual([{ url: 'https://a.example/', title: '' }])
   })
 
-  it('paces its rounds to the account’s two slots', async () => {
+  it('paces its rounds to the account’s slots', async () => {
     const first = deferred()
     const { client, sent } = fakeClient([
       { ...paidCalls([['c1', 'find', '{}']]), settle: first.promise },

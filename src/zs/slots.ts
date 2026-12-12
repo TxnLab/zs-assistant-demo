@@ -3,7 +3,8 @@
  *
  * Every paid turn holds one slot of the account's prepaid pool from the
  * moment its payment opens until its ticket is closed on chain. A Connect
- * account has two (`CONNECT_CLIENT_CONFIG.concurrentSlots`).
+ * account has a few (`CONNECT_TICKET_SLOTS`, as `concurrentSlots` in
+ * `CONNECT_CLIENT_CONFIG`).
  *
  * A turn whose receipt the page verified closes its ticket a few seconds
  * after the answer ends, when the page's settle lands. A paid turn that ended
@@ -13,9 +14,10 @@
  * lone claim only when it is $0, since the page has no receipt to check a
  * larger one against, so a lone claim for anything more holds its slot until
  * the ticket's deadline, when it lapses to the node (by the node, or by the
- * sweep `DEFAULT_LAPSE_FALLBACK_MS` later). The node sets the ticket's life,
- * and some set an hour. So one cut-off answer can halve the account for an
- * hour, and two stop it answering. That is why Stop lets a paid stream finish
+ * sweep `DEFAULT_LAPSE_FALLBACK_MS` later). The node sets the ticket's life
+ * (five minutes by default, longer where an operator chose so). So one cut-off
+ * answer costs the account a slot until then, and enough of them stop it
+ * answering. That is why Stop lets a paid stream finish
  * in the background (`turn.ts`): what it costs is bounded by the turn's output
  * limit; what it saves is the slot.
  *

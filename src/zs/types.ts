@@ -142,7 +142,7 @@ export interface AskOptions {
   /**
    * Cuts the stream itself, paid or not. For teardown only: a paid turn cut
    * before its receipt is read holds one of the account's slots until its
-   * ticket lapses, which can be an hour (`slots.ts`).
+   * ticket lapses (`slots.ts`).
    */
   cut?: AbortSignal
   /** Called with a new object each time something changes, until it ends. */

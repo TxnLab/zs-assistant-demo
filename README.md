@@ -30,7 +30,9 @@ read the [Connect guide](https://docs.zerosignal.ai/building-apps/connect) first
 | Errors as a line for the user          | `src/zs/errors.ts`                                            |
 
 `src/zs/` knows nothing about spending and imports no React: it is the part to
-lift into your own app. `src/assistant/` is this app's half: what the model is
+lift into your own app. `src/zs/client.ts` reads `import.meta.env` (Vite) for
+the network and the popup's address; outside Vite, replace those two reads with
+your own configuration. `src/assistant/` is this app's half: what the model is
 told and what it may do. `src/data/` is the app's data and `src/ui/` its
 interface.
 
@@ -81,7 +83,7 @@ longest answer it could be. The app asks for a small output limit (2,000
 tokens, 8,000 for a model that reasons), caps what one ticket may set aside
 at $0.25, and refuses a node priced well above the model's cheapest.
 
-**An app account has two ticket slots.** A turn holds one from the moment it
+**An app account has a few ticket slots** (`CONNECT_TICKET_SLOTS` in the SDK). A turn holds one from the moment it
 pays until its payment settles, a few seconds after the answer ends. An answer
 with lookups is several turns in quick succession, so before each turn
 `slots.ts` reads how many tickets the account has open on chain and waits for
@@ -90,10 +92,11 @@ a free one.
 **A cut-off answer costs a slot, so don't cut one off.** When a paid answer
 ends before the app has checked its receipt (its stream was aborted, or the
 page was reloaded), the node's charge stands alone and the ticket keeps its
-slot until it expires. A node sets how long that is, and it can be an hour.
+slot until it expires, which the node sets (five minutes by default, longer
+where an operator chose so).
 So Stop ends the answer on screen but lets the turn already paid for finish
 in the background, which costs the rest of one turn. The page asks before it
-closes while an answer is being paid for. When both slots are held, the app
+closes while an answer is being paid for. When every slot is held, the app
 says so and until about when.
 
 **One tab at a time.** Two clients on one account would share those slots and
@@ -105,12 +108,12 @@ statements, so they reach the model inside `<<<` `>>>` and the instructions
 say what that means. The sample data includes one memo that tries to give the
 assistant orders, so you can watch it be ignored.
 
-**The model can search the web, but not read a page.** A page read is a
-request to an address the model chose, made before the app sees it, and an
-instruction hidden in a memo or a search result could put the user's figures
-in that address. Search answers this app's question (who is behind
-`SQ *…`), so it is the only web tool offered, and only while the user has it
-switched on.
+**The model can search the web, but not read a page.** The node has a page
+read too, which it limits to addresses the user gave or a search returned. This
+app doesn't need it: its question is who is behind `SQ *…`, which search
+answers. A tool the model is not given is one that text it reads, in a memo or
+a search result, cannot talk it into using. Search is offered only while the
+user has it switched on.
 
 **Answers are rendered without images, and only web links are links.** An
 image loads the moment it is rendered, which is the same leak by another

@@ -45,9 +45,10 @@ function makeComponents(sources: readonly Source[]): Components {
       const n = citationNumber(children)
       const source = n === null ? undefined : sources.find((s) => s.n === n)
       if (n !== null && source) {
-        // The number, name and title are the source's, so the address must
-        // be too: the model's own URL here could send "Netflix plans"
-        // anywhere.
+        // The label and title are the source's, so the link's address is the
+        // source's too, not the one the model wrote here, which could send
+        // "Netflix plans" anywhere. A source's own address may still be one
+        // the model wrote (`numberSources`), so only http(s) is linked.
         const url = httpUrl(source.url)
         const label = `Source ${n}: ${source.title}`
         return (

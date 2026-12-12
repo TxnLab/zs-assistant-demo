@@ -50,8 +50,7 @@ export const APP_NAME = 'Spending'
  * How long a stop waits for the chat's answers to finish paying before it
  * cuts them and stops the client. A stopped or cleared answer is read to the
  * end of its turn in the background, which can take a while; one cut before
- * its receipt is read holds a ticket slot until its ticket lapses, up to an
- * hour. Only the next start waits on this: the panel moves on at once.
+ * its receipt is read holds a ticket slot until its ticket lapses. Only the next start waits on this: the panel moves on at once.
  */
 export const IDLE_WAIT_MS = 45_000
 

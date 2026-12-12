@@ -85,7 +85,7 @@ export interface Chat {
   /**
    * Teardown only: stops, and cuts every stream still being read. A paid
    * turn cut before its receipt is read holds one of the account's slots
-   * until its ticket lapses, which can be an hour.
+   * until its ticket lapses.
    */
   abort(): void
 }

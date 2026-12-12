@@ -47,8 +47,7 @@ export function useAssistantSessionLifecycle(
     if (!paying) return
     // A reload or a closed tab while an answer is being paid for leaves its
     // ticket unpaid: the node then posts its claim alone, and the ticket
-    // holds one of the account's two slots until it lapses, which can be up
-    // to an hour. So the browser asks first, but only then: a page with a
+    // holds one of the account's slots until it lapses. So the browser asks first, but only then: a page with a
     // `beforeunload` handler is kept out of the back/forward cache, and a
     // prompt on every leave would be a nag.
     const onBeforeUnload = (e: BeforeUnloadEvent) => {

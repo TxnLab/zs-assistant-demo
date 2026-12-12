@@ -53,7 +53,7 @@ function zsLine(err: ZsError): string {
     case 'mbr_pool_exhausted':
       // The gate found a slot free on chain, and the pool refused anyway,
       // through every retry: a settle still landing (`slots.ts`).
-      return 'Earlier answers’ payments are still being settled, and the app’s account can have only two open at a time. Try again in a minute.'
+      return 'Earlier answers’ payments are still being settled, and the app’s account has only so many open at a time. Try again in a minute.'
     case 'no_tee_capacity':
       // `admitsNode` refused every node serving the model: free, priced far
       // above the rest, or without the tools the turn sends.
@@ -101,7 +101,7 @@ function zsLine(err: ZsError): string {
 function slotsHeldLine(freeAt: number | null): string {
   const until =
     freeAt === null
-      ? 'for up to an hour'
+      ? 'until their tickets expire'
       : `until about ${new Date(freeAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
   return `Earlier answers were cut off before they could be paid for, so the app’s account can’t take another yet: its slots are held ${until}. They free themselves; nothing is needed from you.`
 }

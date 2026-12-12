@@ -6,7 +6,7 @@
  * and finishes the ticket: it settles what was owed, or takes the money back.
  * Without it (the SDK's default journal lives in memory) that money stays set
  * aside until someone refunds it by hand, and an app account has room for only
- * two open tickets.
+ * a few open tickets.
  *
  * Every field of a record is public on chain. No prompt or answer is in one.
  */

@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import { ConnectForm } from './ConnectForm'
 import { Composer } from './Composer'
 import { Conversation } from './Conversation'
-import { countWord, formatClock } from './format'
+import { formatClock } from './format'
 import type { SlotReading } from './session'
 import {
   useChatState,
@@ -127,18 +127,16 @@ function ReadyView() {
  * Says why questions are refused or slow when tickets of earlier answers
  * still hold the account's slots. Such a ticket is one an answer cut off
  * before it was paid for (a reload, say) left open: it closes only when it
- * lapses, which the node sets, up to an hour away.
+ * lapses, a time the node sets.
  */
 function SlotsNotice({ slots }: { slots: SlotReading }) {
-  const until =
-    slots.freeAt === null
-      ? 'for up to an hour'
-      : `until about ${formatClock(slots.freeAt)}`
+  const until = (expiry: string) =>
+    slots.freeAt === null ? expiry : `until about ${formatClock(slots.freeAt)}`
   if (slots.open < slots.size) {
     return (
       <p className="slots-line" role="status">
         An earlier answer was cut off before it could be paid for, so answers
-        will be slower {until}.
+        will be slower {until('until its ticket expires')}.
       </p>
     )
   }
@@ -153,8 +151,8 @@ function SlotsNotice({ slots }: { slots: SlotReading }) {
       <p className="slots-notice-title">Questions are paused for now</p>
       <p>
         Earlier answers were cut off before they could be paid for. This app’s
-        account can hold {countWord(slots.size)} at a time, and {held} {until}.
-        This clears by itself.
+        account can hold {slots.size} at a time, and {held}{' '}
+        {until('until their tickets expire')}. This clears by itself.
       </p>
     </div>
   )

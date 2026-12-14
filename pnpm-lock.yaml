@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@txnlab/zerosignal':
-        specifier: 0.26.1
-        version: 0.26.1(algosdk@3.6.0)
+        specifier: 0.27.3
+        version: 0.27.3(algosdk@3.6.0)
       algosdk:
         specifier: 3.6.0
         version: 3.6.0
@@ -444,8 +444,8 @@ packages:
     peerDependencies:
       '@testing-library/dom': '>=7.21.4'
 
-  '@txnlab/zerosignal@0.26.1':
-    resolution: {integrity: sha512-IhfPhmtWwar2BpiPiGcP5U7RbqdjGoqQkVI6ocxSn5p1XuD1R88aR2RV/nGxXnZjnyR6rgqivj54wvuBBPawxw==}
+  '@txnlab/zerosignal@0.27.3':
+    resolution: {integrity: sha512-VzAaanrRzoq+sth5WwD1ejmAj6IHieqOyiXiMHQDlK6qH0/lJGbEifrCDZnSrJrKFB+IJ9Awy57Z/cjXuBQ7JQ==}
     engines: {node: '>=20.19'}
     hasBin: true
     peerDependencies:
@@ -461,8 +461,8 @@ packages:
       '@scure/bip39':
         optional: true
 
-  '@txnlab/zs-proto@0.26.1':
-    resolution: {integrity: sha512-mODlXAWvVji7f7IDHVeswptswjc/OWxDhF7Lk9q36WAdoMm+YK/7MPrT0sBQcjO/OtZYCGZhXe0rC0rFS5jsLA==}
+  '@txnlab/zs-proto@0.27.3':
+    resolution: {integrity: sha512-ykTFvX+crNvDVnizwmHcaRaRc9MVDO9ed7lFvtY5L/kNGeTXj2YUxeNLcMlk+UWsrMuHHKH/Hox/YD39ySyPow==}
     engines: {node: '>=20.19'}
 
   '@types/aria-query@5.0.4':
@@ -2098,19 +2098,19 @@ snapshots:
     dependencies:
       '@testing-library/dom': 10.4.2
 
-  '@txnlab/zerosignal@0.26.1(algosdk@3.6.0)':
+  '@txnlab/zerosignal@0.27.3(algosdk@3.6.0)':
     dependencies:
       '@noble/ed25519': 2.1.0
       '@noble/hashes': 2.2.0
       '@phala/dcap-qvl': 0.6.1
       '@scure/base': 2.2.0
-      '@txnlab/zs-proto': 0.26.1
+      '@txnlab/zs-proto': 0.27.3
       algosdk: 3.6.0
       undici: 7.30.2
     transitivePeerDependencies:
       - encoding
 
-  '@txnlab/zs-proto@0.26.1':
+  '@txnlab/zs-proto@0.27.3':
     dependencies:
       '@cloudflare/blindrsa-ts': 0.4.6
       '@noble/ciphers': 2.2.0
@@ -2287,7 +2287,7 @@ snapshots:
     dependencies:
       '@noble/ciphers': 2.2.0
       '@noble/curves': 2.5.0
-      '@noble/hashes': 2.2.0
+      '@noble/hashes': 2.5.0
       '@noble/post-quantum': 0.5.4
       '@scure/base': 2.2.0
 

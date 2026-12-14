@@ -86,8 +86,8 @@ at $0.25, and refuses a node priced well above the model's cheapest.
 **An app account has a few ticket slots** (`CONNECT_TICKET_SLOTS` in the SDK). A turn holds one from the moment it
 pays until its payment settles, a few seconds after the answer ends. An answer
 with lookups is several turns in quick succession, so before each turn
-`slots.ts` reads how many tickets the account has open on chain and waits for
-a free one.
+`slots.ts` reads how many tickets the account has open on chain, and how many
+its pool backs, and waits for a free one.
 
 **A cut-off answer costs a slot, so don't cut one off.** When a paid answer
 ends before the app has checked its receipt (its stream was aborted, or the

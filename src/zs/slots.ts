@@ -33,6 +33,11 @@
  *   the tickets the last page left open, but the escrow counts them. When
  *   they fill the pool, the turn waits for a settling ticket to land, and
  *   fails with SlotsHeldError, before anything is sent, if none does.
+ * - It asks the chain how many tickets the pool backs. The pool holds what
+ *   its last approval or top-up paid for, which can be fewer slots than the
+ *   Client's `concurrentSlots`, and the node refuses a ticket past what the
+ *   pool backs. So the gate gives out what the pool backs, up to
+ *   `concurrentSlots`.
  *
  * One gate per Client, because the slots belong to the account the Client
  * pays from.
@@ -147,10 +152,18 @@ export function untilAborted<T>(
   })
 }
 
+/** The account's pool as the chain counts it. */
+export interface PoolCount {
+  /** Tickets the account has open on chain now. */
+  open: number
+  /** Tickets the pool's deposit backs, the open ones among them. */
+  backed: number
+}
+
 /** What the gate reads. */
 export interface SlotsChain {
-  /** Tickets the account has open on chain now. Rejects when unreadable. */
-  openTickets(signal?: AbortSignal): Promise<number>
+  /** The account's pool on chain now. Rejects when unreadable. */
+  readPool(signal?: AbortSignal): Promise<PoolCount>
   /**
    * When the first held ticket is expected to free, or null. `live` names
    * the tickets of this page's own turns, which free when they settle.
@@ -177,37 +190,52 @@ export function heldUntil(
 }
 
 /**
- * The chain as the Client's own config reaches it: a simulated call of the
+ * The chain as the Client's own config reaches it: simulated calls of the
  * escrow's `payerDeposit`, which answers the pool's balance and its open
- * tickets in one read (two requests: the params, and the simulate). The
- * journal is the one the Client sweeps.
+ * tickets, and `mbrForTicket`, what one ticket locks of that balance, in one
+ * read (two requests: the params, and the simulate). The journal is the one
+ * the Client sweeps.
  */
 export function clientChain(client: Pick<Client, 'config'>): SlotsChain {
   const cfg = client.config
   const payer = cfg.signer?.address
   let algod: ReturnType<typeof chainAlgod> | undefined
   return {
-    async openTickets(signal) {
+    async readPool(signal) {
       if (!payer) throw new Error('The Client has no Algorand signer')
       algod ??= chainAlgod(cfg)
       const { values } = await simulateEscrowReads(
         algod,
         cfg.network.escrowAppId,
-        [{ method: 'payerDeposit', args: [payer], accounts: [payer] }],
+        [
+          { method: 'payerDeposit', args: [payer], accounts: [payer] },
+          { method: 'mbrForTicket' },
+        ],
         { signal, timeoutMs: READ_TIMEOUT_MS },
       )
-      // (uint64 µALGO on deposit, uint64 live ticket boxes). An answer of
-      // any other shape is a failed read, never a count.
-      const v = values[0]
+      // (uint64 µALGO on deposit, uint64 live ticket boxes), then the uint64
+      // µALGO one ticket box locks. An answer of any other shape is a failed
+      // read, never a count, and so is a box that costs nothing, which would
+      // back tickets without end.
+      const [deposit, ticketMbr] = values
       if (
-        !Array.isArray(v) ||
-        v.length !== 2 ||
-        typeof v[0] !== 'bigint' ||
-        typeof v[1] !== 'bigint'
+        !Array.isArray(deposit) ||
+        deposit.length !== 2 ||
+        typeof deposit[0] !== 'bigint' ||
+        typeof deposit[1] !== 'bigint'
       ) {
         throw new Error('payerDeposit did not answer (uint64,uint64)')
       }
-      return Number(v[1])
+      if (typeof ticketMbr !== 'bigint' || ticketMbr <= 0n) {
+        throw new Error('mbrForTicket did not answer a uint64 above 0')
+      }
+      // The deposit still holds what the open tickets lock, so it backs them
+      // as well as the ones still to open (the SDK's planMbrDeposit counts
+      // the pool's slots the same way).
+      return {
+        open: Number(deposit[1]),
+        backed: Number(deposit[0] / ticketMbr),
+      }
     },
     async freeAt(live) {
       const journal = cfg.stores.journal
@@ -220,7 +248,10 @@ export function clientChain(client: Pick<Client, 'config'>): SlotsChain {
 
 /** What `readSlots` answers. */
 export interface SlotsReading {
-  /** The account's slots. */
+  /**
+   * The account's slots: as many as its pool backs, up to the Client's
+   * `concurrentSlots`, or all of those when the pool backs none.
+   */
   size: number
   /** Tickets open on chain now. */
   open: number
@@ -289,11 +320,12 @@ export class TicketSlots {
 
   /** The chain's count, and the journal's time when it is full. */
   async read(signal?: AbortSignal): Promise<SlotsReading> {
-    const open = await this.#chain.openTickets(signal)
+    const pool = await this.#chain.readPool(signal)
+    const size = this.#sizeOf(pool)
     return {
-      size: this.#size,
-      open,
-      freeAt: open >= this.#size ? await this.#freeAt() : null,
+      size,
+      open: pool.open,
+      freeAt: pool.open >= size ? await this.#freeAt() : null,
     }
   }
 
@@ -308,36 +340,34 @@ export class TicketSlots {
     let waited = false
     for (;;) {
       signal?.throwIfAborted()
-      let open: number | null
+      let pool: PoolCount | null
       try {
-        open = await this.#chain.openTickets(signal)
+        pool = await this.#chain.readPool(signal)
       } catch (err) {
         signal?.throwIfAborted()
         // A read that fails must not stop the answer: the pool itself is the
         // authority, and a turn it refuses as full costs nothing and is sent
-        // again (`ask`). Only this page's own turns are counted then.
+        // again (`ask`). Only this page's own turns are counted then, against
+        // the Client's slots: a failed read never shrinks the gate.
         console.warn('Could not read the account’s open tickets:', err)
-        open = null
+        pool = null
       }
+      const size = this.#sizeOf(pool)
       // From the check to the hold nothing is awaited, so two turns waiting
       // at once can't both take the last slot: the second to look counts the
       // first.
       const mine = this.#live()
       const room =
-        open === null
-          ? mine.length < this.#size
-          : open + this.#notYetCounted(mine) < this.#size
+        pool === null
+          ? mine.length < size
+          : pool.open + this.#notYetCounted(mine) < size
       if (room) return this.#slotOf(this.#hold())
       // Give up only when earlier tickets fill the pool by themselves. A paid
       // turn of this page's frees its slot when it settles, and one still
       // being read (a stopped one included) settles when its stream ends,
       // however long that is.
       const paid = mine.filter((h) => h.paidAt !== null).length
-      if (
-        open !== null &&
-        open - paid >= this.#size &&
-        Date.now() >= giveUpAt
-      ) {
+      if (pool !== null && pool.open - paid >= size && Date.now() >= giveUpAt) {
         throw new SlotsHeldError(await this.#freeAt())
       }
       if (!waited) onWait?.()
@@ -352,6 +382,18 @@ export class TicketSlots {
   #live(): Held[] {
     this.#held = this.#held.filter((h) => !h.isFree)
     return this.#held
+  }
+
+  /**
+   * The slots to give out: as many as the pool backs, up to the Client's.
+   * Unread, the Client's. So is a pool that backs none: the SDK says why a
+   * turn can't open on it, where zero slots here would wait out
+   * SETTLE_WAIT_MS and blame tickets that aren't there.
+   */
+  #sizeOf(pool: PoolCount | null): number {
+    return pool !== null && pool.backed >= 1
+      ? Math.min(this.#size, pool.backed)
+      : this.#size
   }
 
   #freeAt(): Promise<number | null> {
@@ -423,7 +465,7 @@ export class TicketSlots {
 const gates = new WeakMap<object, TicketSlots>()
 
 /**
- * The one gate for `client`'s account, sized by its `concurrentSlots`,
+ * The one gate for `client`'s account, capped by its `concurrentSlots`,
  * reading `chain` (the Client's own, unless a test brings one) once made.
  */
 export function slotsFor(

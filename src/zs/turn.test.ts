@@ -352,7 +352,10 @@ describe('ask', () => {
     const { client, sent } = fakeClient(
       [{ ...paidAnswer('1'), settle: new Promise(() => {}) }, paidAnswer('2')],
       2,
-      { openTickets: async () => 1, freeAt: async () => null },
+      {
+        readPool: async () => ({ open: 1, backed: 2 }),
+        freeAt: async () => null,
+      },
     )
     await ask(client, { model: MODEL, messages })
     // A second ticket would not fit beside it and the first turn too, until
@@ -370,9 +373,9 @@ describe('ask', () => {
       const stop = new AbortController()
       const { client, signals } = fakeClient([paidAnswer('no')], 2, {
         // The gate's read returns as Stop lands.
-        openTickets: async () => {
+        readPool: async () => {
           stop.abort()
-          return 0
+          return { open: 0, backed: 2 }
         },
         freeAt: async () => null,
       })
@@ -410,7 +413,10 @@ describe('ask', () => {
       const { client, sent } = fakeClient(
         [stopped(moreA.promise), stopped(moreB.promise), paidAnswer('third')],
         2,
-        { openTickets: async () => open, freeAt: async () => Date.now() + 3e6 },
+        {
+          readPool: async () => ({ open, backed: 2 }),
+          freeAt: async () => Date.now() + 3e6,
+        },
       )
       const stopAndAsk = async () => {
         const stop = new AbortController()
@@ -699,7 +705,7 @@ describe('ask', () => {
       vi.useFakeTimers()
       const freeAt = Date.now() + 3_600_000
       const { client, sent } = fakeClient([paidAnswer('no')], 2, {
-        openTickets: async () => 2,
+        readPool: async () => ({ open: 2, backed: 2 }),
         freeAt: async () => freeAt,
       })
       const statuses: string[] = []
@@ -719,7 +725,7 @@ describe('ask', () => {
 
     it('goes ahead when the chain says a slot is free, whatever an earlier page did', async () => {
       const { client, sent } = fakeClient([paidAnswer('yes')], 2, {
-        openTickets: async () => 1,
+        readPool: async () => ({ open: 1, backed: 2 }),
         freeAt: async () => null,
       })
       expect((await ask(client, { model: MODEL, messages })).text).toBe('yes')

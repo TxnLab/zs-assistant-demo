@@ -47,6 +47,7 @@ export {
 } from './models'
 export {
   POOL_RETRIES,
+  type PoolCount,
   SETTLE_WAIT_MS,
   type Slot,
   type SlotsChain,

@@ -34,9 +34,12 @@ export interface Sent {
   }
 }
 
-/** A chain whose account never has a ticket open but this page's. */
+/**
+ * A chain whose account never has a ticket open but this page's, and whose
+ * pool backs more slots than any Client here has.
+ */
 export const emptyChain = (): SlotsChain => ({
-  openTickets: async () => 0,
+  readPool: async () => ({ open: 0, backed: 1_000 }),
   freeAt: async () => null,
 })
 

@@ -462,6 +462,13 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     if (!c) return
     const mine = ++slotsRead
     clearSlotsTimer()
+    // A count taken while this tab pays includes its own tickets. Kept, it
+    // would show as an earlier answer's the moment the tab stops paying (a
+    // question asked straight after a Stop does this), so it is taken then.
+    if (anyPaying()) {
+      slotsWanted = true
+      return
+    }
     let reading: SlotReading
     try {
       reading = await deps.readSlots(c)
@@ -474,6 +481,11 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       return
     }
     if (client !== c || mine !== slotsRead) return
+    // A question was sent while the chain was being read.
+    if (anyPaying()) {
+      slotsWanted = true
+      return
+    }
     set({ slots: reading })
     if (reading.open <= 0) return
     // Read again while a slot is held, so its notice goes when it frees,

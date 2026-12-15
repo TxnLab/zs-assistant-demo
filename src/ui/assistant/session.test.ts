@@ -759,6 +759,64 @@ describe('the ticket slots', () => {
     expect(d.readSlots).toHaveBeenCalledTimes(3)
   })
 
+  it('a question asked straight after a Stop does not leave its own ticket counted as an earlier answer’s', async () => {
+    const { chat, update } = manualChat()
+    // The chain counts whatever is open: this tab's ticket while it pays.
+    const readSlots = vi.fn(async () => ({
+      size: 4,
+      open: chat.get().paying ? 1 : 0,
+      freeAt: null,
+    }))
+    const { s } = session({ ...readyWith(chat), readSlots })
+    s.init()
+    await vi.waitFor(() => expect(readSlots).toHaveBeenCalledTimes(1))
+    await flush()
+    vi.useFakeTimers()
+
+    // A stopped answer ends with a problem line, then finishes paying.
+    update({ busy: true, paying: true })
+    update({ busy: false, turns: [failedTurn('t1')] })
+    update({ paying: false })
+    // The next question is sent before the read that Stop asked for.
+    await vi.advanceTimersByTimeAsync(SLOTS_AFTER_PAYING_MS - 1_000)
+    update({ busy: true, paying: true })
+    await vi.advanceTimersByTimeAsync(SLOTS_AFTER_PAYING_MS)
+    expect(readSlots).toHaveBeenCalledTimes(1)
+
+    update({ busy: false, paying: false })
+    expect(s.get().slots?.open).toBe(0)
+    await vi.advanceTimersByTimeAsync(SLOTS_AFTER_PAYING_MS)
+    expect(readSlots).toHaveBeenCalledTimes(2)
+    expect(s.get().slots?.open).toBe(0)
+  })
+
+  it('drops a reading the chain answered after a question was sent', async () => {
+    const { chat, update } = manualChat()
+    const late = deferred<SlotReading>()
+    const readSlots = vi
+      .fn<SessionDeps['readSlots']>()
+      .mockResolvedValueOnce({ size: 4, open: 1, freeAt: null })
+      .mockImplementationOnce(() => late.promise)
+      .mockResolvedValue({ size: 4, open: 1, freeAt: null })
+    const { s } = session({ ...readyWith(chat), readSlots })
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    s.init()
+    await vi.waitFor(() => expect(s.get().slots?.open).toBe(1))
+
+    // The 30 s read is out when the question is sent, and counts its ticket.
+    await vi.advanceTimersByTimeAsync(SLOTS_REREAD_MS)
+    expect(readSlots).toHaveBeenCalledTimes(2)
+    update({ busy: true, paying: true })
+    late.resolve({ size: 4, open: 2, freeAt: null })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(s.get().slots?.open).toBe(1)
+
+    update({ busy: false, paying: false })
+    expect(s.get().slots?.open).toBe(1)
+    await vi.advanceTimersByTimeAsync(SLOTS_AFTER_PAYING_MS)
+    expect(readSlots).toHaveBeenCalledTimes(3)
+  })
+
   it('keeps `paying` while a stopped chat finishes behind a restart', async () => {
     const { chat, update } = manualChat()
     const idle = deferred<void>()

@@ -133,3 +133,7 @@ taken it. An app that pays its own way keeps off free-serving nodes
 ```bash
 pnpm run check   # typecheck, lint, format, tests, build
 ```
+
+## License
+
+Apache-2.0. See [`LICENSE`](./LICENSE).

@@ -12,6 +12,10 @@ It is an example of adding an assistant to an app you already have. For the
 smallest possible integration (connect, build a client, send one message),
 read the [Connect guide](https://docs.zerosignal.ai/building-apps/connect) first.
 
+Adding Connect to your own app, or having a coding agent do it? Start with
+[`INTEGRATING.md`](./INTEGRATING.md): what to read, what to copy from here,
+and what to test by hand.
+
 ## What it shows
 
 | Pattern                                | Where                                                         |

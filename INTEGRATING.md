@@ -95,6 +95,12 @@ holds the lifecycle: starting, connecting, the balance, the slots notice,
 stopping. `session-context.tsx` binds it to React and adds the two page
 events in rule 4.
 
+In a React app, the components beside them carry over too: the connect form,
+the account chip, the conversation and the approval card. Copy them, change
+the wording, and style their class names yourself (`src/styles.css` does it
+here). In another framework, keep `session.ts` and write the binding and the
+components yourself.
+
 ## Rules
 
 Each of these costs the user money or safety when it is missed.

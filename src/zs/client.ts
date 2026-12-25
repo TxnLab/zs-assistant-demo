@@ -1,6 +1,5 @@
 /**
- * ZeroSignal Connect, and the Client that pays from the account it hands
- * over.
+ * ZeroSignal Connect, and the Client that pays from the grant it hands over.
  */
 import {
   Client,
@@ -8,15 +7,11 @@ import {
   type SpendGuard,
   type StorageAdapter,
   networkNames,
+  parseGrantToken,
 } from '@txnlab/zerosignal'
-import {
-  CONNECT_CLIENT_CONFIG,
-  type ConnectResult,
-  connect,
-  connectSigner,
-} from '@txnlab/zerosignal/connect'
+import { type ConnectResult, connect } from '@txnlab/zerosignal/connect'
 
-import type { AppAccount } from './account'
+import type { AppGrant } from './grant'
 import { localStorageJournal } from './journal'
 
 /** The network this build expects: `VITE_ZS_NETWORK`, mainnet when unset. */
@@ -41,14 +36,20 @@ export interface ConnectOptions {
   appName: string
   /** The balance to suggest, in USDC base units. The user decides. */
   cap?: bigint
+  /**
+   * The ids of the models the app needs, if it works with only a few: the
+   * window then has the user pick an operator that serves one. This app takes
+   * any model that can use tools (`models.ts`), so it names none.
+   */
+  models?: string[]
   signal?: AbortSignal
 }
 
 /**
- * Opens the ZeroSignal Connect window, where the user funds an account for
- * this app. Call it straight from a click handler, before anything is awaited
- * there: the window opens inside this call, and a browser blocks a window
- * opened after the click's task has ended.
+ * Opens the ZeroSignal Connect window, where the user sets money aside for
+ * this app and picks the operators it may pay. Call it straight from a click
+ * handler, before anything is awaited there: the window opens inside this
+ * call, and a browser blocks a window opened after the click's task has ended.
  */
 export function openConnect(opts: ConnectOptions): Promise<ConnectResult> {
   return connect({
@@ -59,12 +60,11 @@ export function openConnect(opts: ConnectOptions): Promise<ConnectResult> {
   })
 }
 
-/** The account in an approved result, as `saveAccount` keeps it. */
-export function toAppAccount(
+/** The grant in an approved result, as `saveGrant` keeps it. */
+export function toAppGrant(
   result: Extract<ConnectResult, { kind: 'approved' }>,
-): AppAccount {
-  const { network, address, generation, seed } = result
-  return { network, address, generation, seed }
+): AppGrant {
+  return { network: result.network, token: result.grantToken }
 }
 
 /**
@@ -73,8 +73,8 @@ export function toAppAccount(
  * its output limit, and with web search on, room for every search's results)
  * and charges what was used, usually a cent or less. This is a backstop for
  * something wild, such as a runaway conversation or a node priced far above
- * its peers, not a budget: what the account holds is the budget. It is low
- * enough that a few tickets at the cap fit in a modestly funded account.
+ * its peers, not a budget: what the grant holds is the budget. It is low
+ * enough that a few tickets at the cap fit in a modest one.
  */
 export const MAX_TICKET_MICRO_USDC = 250_000
 
@@ -82,10 +82,6 @@ export const MAX_TICKET_MICRO_USDC = 250_000
  * The app's spending policy. A ticket over the cap moves the turn on to the
  * next node; when even the cheapest expected is over it, the turn fails with
  * kind `spend_cap`.
- *
- * A free ticket (`maxPrice` 0) is refused too: see `admitsNode` in
- * `models.ts`, which keeps turns off nodes that advertise the model free.
- * This catches a node whose price changed after it was read.
  */
 export const ticketSpendGuard: SpendGuard = {
   admit(estimate) {
@@ -94,7 +90,6 @@ export const ticketSpendGuard: SpendGuard = {
     }
   },
   reserve(_ticketId, maxPrice) {
-    if (maxPrice === 0) throw new Error('A free ticket: not for this app')
     if (maxPrice > MAX_TICKET_MICRO_USDC) {
       throw new Error(`A ticket priced at ${maxPrice}, over the cap`)
     }
@@ -130,70 +125,73 @@ const catalogStorage: StorageAdapter = {
   },
 }
 
-/** Another tab of this browser already runs a Client for the account. */
-export class AccountInUseError extends Error {
-  name = 'AccountInUseError'
+/** Another tab of this browser already runs a Client for the grant. */
+export class GrantInUseError extends Error {
+  name = 'GrantInUseError'
   constructor() {
-    super('The account is in use in another tab')
+    super('The grant is in use in another tab')
   }
 }
 
 // What stopClient releases, per Client.
-const unlocks = new WeakMap<Client, () => void>()
+const unlocks = new WeakMap<Client, () => Promise<void>>()
 
 /**
- * Holds the account for this tab until the returned function is called, or
- * rejects with AccountInUseError when another tab holds it.
+ * Holds the grant's key for this tab until the returned function is called, or
+ * rejects with GrantInUseError when another tab holds it. `address` is the
+ * key's, which is public: a lock's name can be read by every script here.
  *
- * Two Clients paying from one account each sweep its open tickets, each
- * reads the other's live ones as nobody's, and both would refund or settle
- * the same ticket. The SDK refuses a second Client over one journal object
- * in a page, but other tabs have their own. A Web Lock spans the tabs.
+ * What the function returns settles once the browser has let the lock go, a
+ * moment later. A start that didn't wait for it would find the grant in use by
+ * this very tab, as React's StrictMode does on every load in development.
+ *
+ * Two Clients paying with one key each sweep its open tickets, each reads the
+ * other's live ones as nobody's, and both would settle the same ticket. The
+ * SDK refuses a second Client over one journal object in a page, but other
+ * tabs have their own. A Web Lock spans the tabs.
  */
-function holdAccount(address: string): Promise<() => void> {
+function holdGrant(address: string): Promise<() => Promise<void>> {
   const locks = globalThis.navigator?.locks
   // Every current browser has Web Locks. Without them, a second tab is not
   // caught: the app goes on, as it did before tabs were checked.
-  if (!locks) return Promise.resolve(() => {})
+  if (!locks) return Promise.resolve(async () => {})
   return new Promise((resolve, reject) => {
     let unlock!: () => void
     const held = new Promise<void>((r) => (unlock = r))
-    locks
-      .request(
-        `zs-assistant-demo:account:${address}`,
-        { ifAvailable: true },
-        (lock) => {
-          if (!lock) return reject(new AccountInUseError())
-          resolve(unlock)
-          // The lock is held until this settles.
-          return held
-        },
-      )
-      .catch(reject)
+    const released = locks.request(
+      `zs-assistant-demo:grant:${address}`,
+      { ifAvailable: true },
+      (lock) => {
+        if (!lock) return reject(new GrantInUseError())
+        resolve(() => {
+          unlock()
+          return released
+        })
+        // The lock is held until this settles.
+        return held
+      },
+    )
+    released.catch(reject)
   })
 }
 
 /**
- * A Client that pays from `account`. It reads the escrow's settings from
- * the network, so it fails when the network can't be reached. Rejects with
- * AccountInUseError when another tab runs one for the account. Stop it with
- * `stopClient`, which frees the account for another tab.
+ * A Client that pays from `grant`. It reads the escrow's settings from the
+ * network, so it fails when the network can't be reached. Rejects with
+ * GrantInUseError when another tab runs one for the grant. Stop it with
+ * `stopClient`, which frees the grant for another tab.
  */
 export async function startClient(
-  account: AppAccount,
+  grant: AppGrant,
   signal?: AbortSignal,
 ): Promise<Client> {
-  const unlock = await holdAccount(account.address)
+  const unlock = await holdGrant(parseGrantToken(grant.token).address)
   try {
     const client = await Client.create(
       {
-        // Signs as the app account. The key never leaves this page.
-        signer: connectSigner(account.seed),
-        network: { network: account.network },
-        // The account's pool is funded for its ticket slots. Without this the
-        // Client would try to fund more from an account that holds only a
-        // fee float.
-        ...CONNECT_CLIENT_CONFIG,
+        // Holds the network, the grant and the key that signs for it, which
+        // never leaves this page.
+        grantToken: grant.token,
         spendGuard: ticketSpendGuard,
         storage: catalogStorage,
         stores: { journal: localStorageJournal() },
@@ -203,7 +201,7 @@ export async function startClient(
     unlocks.set(client, unlock)
     return client
   } catch (err) {
-    unlock()
+    await unlock()
     throw err
   }
 }
@@ -213,7 +211,7 @@ const STOP_WAIT_MS = 15_000
 
 /**
  * Stops `client` once the payments it is sending are sent, and frees the
- * account for another tab.
+ * grant for another tab.
  *
  * It waits only for payments already under way. An answer still running, or
  * one stopped and still being read in the background, has not started its
@@ -227,7 +225,7 @@ export async function stopClient(client: Client): Promise<void> {
     await client.waitSettles(AbortSignal.timeout(STOP_WAIT_MS)).catch(() => {})
     await client.close()
   } finally {
-    unlocks.get(client)?.()
+    await unlocks.get(client)?.()
     unlocks.delete(client)
   }
 }

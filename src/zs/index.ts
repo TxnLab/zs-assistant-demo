@@ -1,14 +1,8 @@
 /**
- * The ZeroSignal side of the assistant: connect an account, pick a model,
- * and ask, with the app's tools, paying for each turn from the account.
+ * The ZeroSignal side of the assistant: connect, pick a model, and ask, with
+ * the app's tools, paying for each turn from the grant.
  */
-export {
-  type AppAccount,
-  forgetAccount,
-  loadAccount,
-  saveAccount,
-} from './account'
-export { readBalance } from './balance'
+export { readBalance, waitForGrant } from './balance'
 export {
   type Citation,
   type Source,
@@ -19,18 +13,25 @@ export {
   withoutCitations,
 } from './citations'
 export {
-  AccountInUseError,
   type ConnectOptions,
   type ConnectResult,
+  GrantInUseError,
   MAX_TICKET_MICRO_USDC,
   NETWORK,
   openConnect,
   startClient,
   stopClient,
   ticketSpendGuard,
-  toAppAccount,
+  toAppGrant,
 } from './client'
 export { errorLine } from './errors'
+export {
+  type AppGrant,
+  forgetGrant,
+  grantNumber,
+  loadGrant,
+  saveGrant,
+} from './grant'
 export { localStorageJournal } from './journal'
 export {
   type AssistantModel,
@@ -46,15 +47,15 @@ export {
   maxOutputFor,
 } from './models'
 export {
-  POOL_RETRIES,
-  type PoolCount,
   SETTLE_WAIT_MS,
+  SLOTS_FULL_RETRIES,
   type Slot,
+  type SlotCount,
   type SlotsChain,
   SlotsHeldError,
   type SlotsReading,
   TicketSlots,
-  isPoolFull,
+  isSlotsFull,
   readSlots,
   slotsFor,
 } from './slots'

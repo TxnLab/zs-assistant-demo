@@ -99,10 +99,11 @@ describe('loadModels', () => {
     expect(best?.id).toBe(`m${PICKER_SIZE + 1}`)
   })
 
-  it('lists ids one by one when the registry can’t group them', async () => {
+  it('lists ids one by one when they can’t be grouped, only those the grant can pay for', async () => {
     const client = {
       modelGroups: async () => undefined,
-      registry: { allModelDetails: async () => [group('solo').details] },
+      catalog: { allModelDetails: async () => [group('solo').details] },
+      registry: { allModelDetails: async () => [group('other').details] },
     } as unknown as Client
     expect((await loadModels(client)).default?.members).toEqual(['solo'])
   })
@@ -159,25 +160,10 @@ describe('admitsNode', () => {
     expect(admitsNode(node({ m: {} }), model, false)).toBe(true)
   })
 
-  it('refuses a node serving the model free, under any of its ids', () => {
+  it('judges a node by any of the model’s ids', () => {
     expect(
-      admitsNode(
-        node({ m: { inputUsdPer1m: 0, outputUsdPer1m: 0 } }),
-        model,
-        false,
-      ),
+      admitsNode(node({ 'vendor/m': { inputUsdPer1m: 9 } }), model, false),
     ).toBe(false)
-    expect(
-      admitsNode(
-        node({ 'vendor/m': { inputUsdPer1m: 0, outputUsdPer1m: 0 } }),
-        model,
-        false,
-      ),
-    ).toBe(false)
-    // Only output priced is still paid.
-    expect(admitsNode(node({ m: { inputUsdPer1m: 0 } }), model, false)).toBe(
-      true,
-    )
   })
 
   it(`takes rates up to ${FAIR_PRICE_FACTOR}× the cheapest, and no more`, () => {

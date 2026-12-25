@@ -106,7 +106,7 @@ export interface Answer {
   truncated: boolean
   /** The model gave no text and called nothing. */
   empty: boolean
-  /** The node's receipt failed its check; the SDK protested it. */
+  /** The node's receipt failed its check, so the SDK did not sign for it. */
   violated: boolean
   /** Why the turn failed, or null. What arrived before it is kept. */
   error: unknown
@@ -141,7 +141,7 @@ export interface AskOptions {
   signal?: AbortSignal
   /**
    * Cuts the stream itself, paid or not. For teardown only: a paid turn cut
-   * before its receipt is read holds one of the account's slots until its
+   * before its receipt is read holds one of the grant's slots until its
    * ticket lapses (`slots.ts`).
    */
   cut?: AbortSignal

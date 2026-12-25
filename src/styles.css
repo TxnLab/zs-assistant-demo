@@ -1155,7 +1155,7 @@ td.c-amount {
   font-size: 12.5px;
 }
 
-/* Earlier answers' tickets hold the account's slots. */
+/* Earlier answers' tickets hold the grant's slots. */
 .slots-notice {
   display: grid;
   gap: 4px;
@@ -1945,9 +1945,8 @@ td.c-amount {
   font-weight: 600;
 }
 
-.account-address {
+.account-grant {
   color: var(--ink-2);
-  font-family: var(--font-mono);
   font-size: 12px;
 }
 

@@ -2,11 +2,15 @@
  * Open tickets, kept in localStorage so they outlive the tab.
  *
  * A ticket is the money set aside for one answer. If the tab closes or
- * reloads before the answer is paid for, the next Client reads this journal
- * and finishes the ticket: it settles what was owed, or takes the money back.
- * Without it (the SDK's default journal lives in memory) that money stays set
- * aside until someone refunds it by hand, and an app account has room for only
- * a few open tickets.
+ * reloads before the answer is paid for, its ticket stays open, and the next
+ * Client learns of it from this journal: when it expires, which the slots
+ * notice shows (`slots.ts`), and how it ended, once it has. Without it (the
+ * SDK's default journal lives in memory) the app could only say that a slot
+ * is held, not until when.
+ *
+ * It doesn't end the ticket. That takes a transaction, and the grant's key
+ * holds no coin to send one with: the node settles the ticket or lets it
+ * lapse, or the user ends it in ZeroSignal.
  *
  * Every field of a record is public on chain. No prompt or answer is in one.
  */

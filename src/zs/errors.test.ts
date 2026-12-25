@@ -1,6 +1,6 @@
 import { ProviderError, ZsError, type ZsErrorInit } from '@txnlab/zerosignal'
 
-import { AccountInUseError } from './client'
+import { GrantInUseError } from './client'
 import { errorLine } from './errors'
 import { SlotsHeldError } from './slots'
 
@@ -8,18 +8,57 @@ const zs = (init: Partial<ZsErrorInit> & Pick<ZsErrorInit, 'kind'>) =>
   new ZsError({ code: '', message: '', ...init })
 
 describe('errorLine', () => {
-  it('asks for money when the account can’t pay', () => {
-    expect(errorLine(zs({ kind: 'funds', code: 'wallet_unfunded' }))).toMatch(
-      /^The app’s account can’t pay.*Add money/,
-    )
+  it('asks for money when there is too little left', () => {
+    expect(
+      errorLine(zs({ kind: 'funds', code: 'grant_balance_too_low' })),
+    ).toMatch(/isn’t enough left.*Add money/)
   })
 
-  it('says earlier payments are still being settled for mbr_pool_exhausted, without promising seconds', () => {
-    const line = errorLine(zs({ kind: 'busy', code: 'mbr_pool_exhausted' }))
-    expect(line).toMatch(/still being settled/)
-    expect(line).toMatch(/in a minute/)
-    expect(line).not.toMatch(/seconds/)
+  it.each([
+    'grant_not_found',
+    'grant_revoked',
+    'grant_key_not_found',
+    'grant_key_revoked',
+  ])('says the app is switched off, and to connect again, for %s', (code) => {
+    const line = errorLine(zs({ kind: 'funds', code }))
+    expect(line).toMatch(/switched off in ZeroSignal\. Connect again/)
+    expect(line).not.toMatch(/Add money/)
   })
+
+  // Kind `funds` too, and money would change nothing.
+  it.each([
+    ['grant_free_ticket', /None of the operators you picked .* right now/],
+    ['grant_ticket_too_long', /longer than this app may.*Pick another model/],
+    ['grant_expired', /A limit set on this app/],
+    ['grant_key_expired', /A limit set on this app/],
+    ['grant_daily_limit', /A limit set on this app/],
+    ['grant_key_daily_limit', /A limit set on this app/],
+    ['grant_key_total_limit', /A limit set on this app/],
+    ['grant_key_ticket_limit', /A limit set on this app/],
+  ])('doesn’t ask for money for %s', (code, says) => {
+    const line = errorLine(zs({ kind: 'funds', code }))
+    expect(line).toMatch(says)
+    expect(line).not.toMatch(/Add money/)
+  })
+
+  it('says where to change the operators when none picked serves the model', () => {
+    const line = errorLine(
+      zs({ kind: 'funds', code: 'grant_operator_not_approved' }),
+    )
+    expect(line).toMatch(/operators you picked/)
+    expect(line).toMatch(/Settings → App accounts/)
+    expect(line).not.toMatch(/Add money/)
+  })
+
+  it.each(['grant_key_too_many_tickets', 'grant_deposit_too_low'])(
+    'says earlier payments are still being settled for %s, without promising seconds',
+    (code) => {
+      const line = errorLine(zs({ kind: 'busy', code }))
+      expect(line).toMatch(/still being settled/)
+      expect(line).toMatch(/in a minute/)
+      expect(line).not.toMatch(/seconds/)
+    },
+  )
 
   describe('when earlier tickets hold every slot', () => {
     it('says why, until about when, and that nothing is needed', () => {
@@ -38,23 +77,24 @@ describe('errorLine', () => {
       )
     })
 
-    it('says until the tickets expire when the journal can’t tell', () => {
-      expect(errorLine(new SlotsHeldError(null))).toContain(
-        'held until their tickets expire.',
-      )
+    // A ticket whose node went away for good is past its time too, and only
+    // the user can free it.
+    it('says where to free them when the journal can’t tell', () => {
+      const line = errorLine(new SlotsHeldError(null))
+      expect(line).toMatch(/usually free themselves in minutes/)
+      expect(line).toMatch(/Settings → App accounts/)
+      expect(line).not.toMatch(/nothing is needed/)
     })
   })
 
-  it('names the per-answer cap for spend_cap, and the free refusal too', () => {
-    const line = errorLine(
-      zs({ kind: 'spend_cap', code: 'spend_cap_exceeded' }),
-    )
-    expect(line).toMatch(/\$0\.25/)
-    expect(line).toMatch(/never free/)
+  it('names the per-answer cap for spend_cap', () => {
+    expect(
+      errorLine(zs({ kind: 'spend_cap', code: 'spend_cap_exceeded' })),
+    ).toMatch(/\$0\.25/)
   })
 
   it('says the assistant is open in another tab', () => {
-    expect(errorLine(new AccountInUseError())).toBe(
+    expect(errorLine(new GrantInUseError())).toBe(
       'The assistant is open in another tab of this browser. Close that tab, or use the assistant there.',
     )
   })
@@ -83,12 +123,12 @@ describe('errorLine', () => {
     )
   })
 
-  it('adds that money set aside comes back by itself when the turn paid', () => {
+  it('adds what becomes of money set aside when the turn paid', () => {
     const line = errorLine(
       zs({ kind: 'interrupted', code: 'stream_interrupted', paid: true }),
     )
     expect(line).toBe(
-      'The answer was cut off. Try again. Anything set aside for it is settled or returned by itself.',
+      'The answer was cut off. Try again. Money set aside for it is usually settled or returned within minutes.',
     )
   })
 

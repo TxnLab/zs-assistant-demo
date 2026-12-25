@@ -2,9 +2,9 @@ import { ZsError } from '@txnlab/zerosignal'
 
 import {
   OPEN_LANDS_MS,
-  POOL_RETRIES,
   POLL_MS,
   SETTLE_WAIT_MS,
+  SLOTS_FULL_RETRIES,
   SlotsHeldError,
 } from './slots'
 import {
@@ -16,9 +16,9 @@ import {
   done,
   fakeClient,
   paidAnswer,
-  poolFull,
   reasoning,
   receipt,
+  slotsFull,
   text,
   usage,
   webStatus,
@@ -353,7 +353,7 @@ describe('ask', () => {
       [{ ...paidAnswer('1'), settle: new Promise(() => {}) }, paidAnswer('2')],
       2,
       {
-        readPool: async () => ({ open: 1, backed: 2 }),
+        readCount: async () => ({ open: 1, allowed: 2 }),
         freeAt: async () => null,
       },
     )
@@ -373,9 +373,9 @@ describe('ask', () => {
       const stop = new AbortController()
       const { client, signals } = fakeClient([paidAnswer('no')], 2, {
         // The gate's read returns as Stop lands.
-        readPool: async () => {
+        readCount: async () => {
           stop.abort()
-          return { open: 0, backed: 2 }
+          return { open: 0, allowed: 2 }
         },
         freeAt: async () => null,
       })
@@ -414,7 +414,7 @@ describe('ask', () => {
         [stopped(moreA.promise), stopped(moreB.promise), paidAnswer('third')],
         2,
         {
-          readPool: async () => ({ open, backed: 2 }),
+          readCount: async () => ({ open, allowed: 2 }),
           freeAt: async () => Date.now() + 3e6,
         },
       )
@@ -587,7 +587,7 @@ describe('ask', () => {
     it('sends the turn again once the error’s retryAfter has passed', async () => {
       vi.useFakeTimers()
       const { client, sent } = fakeClient([
-        { error: poolFull(2000) },
+        { error: slotsFull(2000) },
         paidAnswer('ok'),
       ])
       const pending = ask(client, { model: MODEL, messages })
@@ -600,20 +600,20 @@ describe('ask', () => {
       expect(answer.error).toBeNull()
     })
 
-    it(`gives up after ${POOL_RETRIES} retries`, async () => {
-      const turns = Array.from({ length: POOL_RETRIES + 2 }, () => ({
-        error: poolFull(1),
+    it(`gives up after ${SLOTS_FULL_RETRIES} retries`, async () => {
+      const turns = Array.from({ length: SLOTS_FULL_RETRIES + 2 }, () => ({
+        error: slotsFull(1),
       }))
       const { client, sent } = fakeClient(turns)
       const answer = await ask(client, { model: MODEL, messages })
-      expect(sent).toHaveLength(POOL_RETRIES + 1)
-      expect((answer.error as ZsError).code).toBe('mbr_pool_exhausted')
+      expect(sent).toHaveLength(SLOTS_FULL_RETRIES + 1)
+      expect((answer.error as ZsError).code).toBe('grant_key_too_many_tickets')
     })
 
     it('costs nothing, though the refusal says paid, even after payment.committed', async () => {
-      const turns = Array.from({ length: POOL_RETRIES + 1 }, () => ({
+      const turns = Array.from({ length: SLOTS_FULL_RETRIES + 1 }, () => ({
         events: [committed()],
-        error: poolFull(1),
+        error: slotsFull(1),
       }))
       const { client } = fakeClient(turns)
       const answer = await ask(client, { model: MODEL, messages })
@@ -623,7 +623,9 @@ describe('ask', () => {
 
     it('succeeds on the last retry', async () => {
       const turns = [
-        ...Array.from({ length: POOL_RETRIES }, () => ({ error: poolFull(1) })),
+        ...Array.from({ length: SLOTS_FULL_RETRIES }, () => ({
+          error: slotsFull(1),
+        })),
         paidAnswer('finally'),
       ]
       const { client } = fakeClient(turns)
@@ -646,7 +648,7 @@ describe('ask', () => {
     it('stops waiting to retry when the signal aborts', async () => {
       const stop = new AbortController()
       const { client, sent } = fakeClient([
-        { error: poolFull(60_000) },
+        { error: slotsFull(60_000) },
         paidAnswer('no'),
       ])
       const pending = ask(client, {
@@ -705,7 +707,7 @@ describe('ask', () => {
       vi.useFakeTimers()
       const freeAt = Date.now() + 3_600_000
       const { client, sent } = fakeClient([paidAnswer('no')], 2, {
-        readPool: async () => ({ open: 2, backed: 2 }),
+        readCount: async () => ({ open: 2, allowed: 2 }),
         freeAt: async () => freeAt,
       })
       const statuses: string[] = []
@@ -725,7 +727,7 @@ describe('ask', () => {
 
     it('goes ahead when the chain says a slot is free, whatever an earlier page did', async () => {
       const { client, sent } = fakeClient([paidAnswer('yes')], 2, {
-        readPool: async () => ({ open: 1, backed: 2 }),
+        readCount: async () => ({ open: 1, allowed: 2 }),
         freeAt: async () => null,
       })
       expect((await ask(client, { model: MODEL, messages })).text).toBe('yes')

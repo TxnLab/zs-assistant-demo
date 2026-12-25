@@ -1,11 +1,11 @@
 /**
  * The assistant's lifecycle, in one place, outside React:
  *
- *   saved account ─▶ startClient ─▶ loadModels ─▶ createChat     (start)
- *   chat.clear() ─▶ chat.idle() ─▶ stopClient                    (stop)
+ *   saved grant ─▶ startClient ─▶ loadModels ─▶ createChat     (start)
+ *   chat.clear() ─▶ chat.idle() ─▶ stopClient                  (stop)
  *
- * plus Connect (a first account, a top-up, or a new account after the user
- * switched the app off), the balance, and forgetting the account. The page
+ * plus Connect (a first grant, a change to it, or a new one after the user
+ * switched the app off), the balance, and forgetting the grant. The page
  * reads it through `get`/`subscribe`, like the data store and the chat.
  *
  * Every function that reaches the network or the SDK comes in through
@@ -24,26 +24,27 @@ import type { Store } from '../../data'
 import {
   NETWORK,
   errorLine,
-  forgetAccount,
-  loadAccount,
+  forgetGrant,
+  loadGrant,
   loadModels,
   openConnect,
   readBalance,
   readSlots,
-  saveAccount,
+  saveGrant,
   startClient,
   stopClient,
-  toAppAccount,
+  toAppGrant,
+  waitForGrant,
 } from '../../zs'
 import type {
-  AppAccount,
+  AppGrant,
   AssistantModel,
   ConnectOptions,
   ConnectResult,
 } from '../../zs'
 import { parseAmount } from './format'
 
-/** The name ZeroSignal shows the user when this app asks for an account. */
+/** The name ZeroSignal shows the user when this app asks to connect. */
 export const APP_NAME = 'Spending'
 
 /**
@@ -58,7 +59,11 @@ export const IDLE_WAIT_MS = 45_000
  * When the balance is read again after an answer's payment is sent, on top
  * of the read at once. A payment lands a round or two after it is sent, and
  * until then the chain still shows the answer's reserve locked: one read at
- * once alone would leave the header showing less than the account holds.
+ * once alone would leave the header showing less than the grant holds.
+ *
+ * The grant is read again at the same times after the user changed it: the
+ * node this app reads from can be a moment behind the one that told
+ * ZeroSignal the change had landed.
  */
 export const BALANCE_REREAD_MS = [4_000, 10_000] as const
 
@@ -72,7 +77,7 @@ export const SLOTS_REREAD_MS = 30_000
  */
 export const SLOTS_AFTER_PAYING_MS = 5_000
 
-/** The account's ticket slots on chain (`readSlots` in src/zs). */
+/** The grant's ticket slots on chain (`readSlots` in src/zs). */
 export interface SlotReading {
   size: number
   open: number
@@ -83,12 +88,13 @@ export interface SlotReading {
 export interface SessionDeps {
   network: NetworkName
   openConnect: (opts: ConnectOptions) => Promise<ConnectResult>
-  toAppAccount: typeof toAppAccount
-  loadAccount: typeof loadAccount
-  saveAccount: typeof saveAccount
-  forgetAccount: typeof forgetAccount
+  toAppGrant: typeof toAppGrant
+  loadGrant: typeof loadGrant
+  saveGrant: typeof saveGrant
+  forgetGrant: typeof forgetGrant
   startClient: typeof startClient
   stopClient: typeof stopClient
+  waitForGrant: typeof waitForGrant
   loadModels: typeof loadModels
   readBalance: typeof readBalance
   readSlots: (client: Client) => Promise<SlotReading>
@@ -98,12 +104,13 @@ export interface SessionDeps {
 export const realDeps: SessionDeps = {
   network: NETWORK,
   openConnect,
-  toAppAccount,
-  loadAccount,
-  saveAccount,
-  forgetAccount,
+  toAppGrant,
+  loadGrant,
+  saveGrant,
+  forgetGrant,
   startClient,
   stopClient,
+  waitForGrant,
   loadModels,
   readBalance,
   readSlots,
@@ -112,12 +119,12 @@ export const realDeps: SessionDeps = {
 
 export type Phase =
   /** Nothing saved: the connect form is the whole panel. */
-  | 'no-account'
+  | 'not-connected'
   /** Client starting, then models loading. */
   | 'starting'
   /** Start-up failed; `error` says why, and `retry` tries again. */
   | 'failed'
-  /** Started, but no node serves a model the assistant can use. */
+  /** Started, but no operator the user picked serves a model the assistant can use. */
   | 'no-model'
   | 'ready'
 
@@ -125,14 +132,14 @@ export type Balance =
   | { kind: 'none' }
   | { kind: 'reading' }
   | { kind: 'ok'; micro: bigint }
-  /** The account holds no USDC: the user switched the app off in ZeroSignal. */
-  | { kind: 'closed' }
+  /** The user switched the app off in ZeroSignal. */
+  | { kind: 'off' }
   | { kind: 'error'; message: string }
 
 export interface ConnectForm {
   open: boolean
   /** Which explanation leads the form. */
-  reason: 'first' | 'add-money' | 'closed'
+  reason: 'first' | 'add-money' | 'off'
   /** A ZeroSignal window is open and its answer not yet in. */
   busy: boolean
   /** The last attempt's outcome, or an amount problem. */
@@ -141,18 +148,22 @@ export interface ConnectForm {
 
 export interface SessionState {
   phase: Phase
-  account: AppAccount | null
+  grant: AppGrant | null
   error: string | null
   chat: Chat | null
+  /**
+   * Empty while `ready` when the user moved the app to operators that serve
+   * none it can use: the conversation stays, and takes no question.
+   */
   models: readonly AssistantModel[]
   modelId: string | null
   web: boolean
   balance: Balance
   connect: ConnectForm
-  /** A standing note, such as the browser refusing to keep the key. */
+  /** A standing note, such as the browser refusing to keep the grant. */
   notice: string | null
   /**
-   * The last reading of the account's ticket slots, or null before one, or
+   * The last reading of the grant's ticket slots, or null before one, or
    * when it could not be read (which then shows nothing and blocks nothing).
    * Counts this tab's own tickets too: see `paying`.
    */
@@ -173,7 +184,7 @@ export interface AssistantSession {
   approvals: Approvals
   /** The network this build connects on. */
   network: NetworkName
-  /** Loads the saved account, if any, and starts. */
+  /** Loads the saved grant, if any, and starts. */
   init(): void
   /** Stops the chat and the client, as on unmount. */
   dispose(): Promise<void>
@@ -193,6 +204,8 @@ export interface AssistantSession {
   retry(): void
   forget(): Promise<void>
   refreshBalance(): Promise<void>
+  /** Reads the balance and the models again, keeping the conversation. */
+  refreshGrant(): Promise<void>
   setModel(id: string): void
   setWeb(on: boolean): void
 }
@@ -205,6 +218,8 @@ export interface SessionOptions {
   deps?: SessionDeps
 }
 
+type Models = Awaited<ReturnType<typeof loadModels>>
+
 const closedForm: ConnectForm = {
   open: false,
   reason: 'first',
@@ -216,7 +231,7 @@ const message = (err: unknown) =>
   err instanceof Error ? err.message : String(err)
 
 const NOT_KEPT =
-  'This browser would not save the app’s key, so you will need to connect again after a reload.'
+  'This browser would not save the connection, so you will need to connect again after a reload.'
 
 function resultLine(result: Exclude<ConnectResult, { kind: 'approved' }>) {
   switch (result.kind) {
@@ -248,8 +263,8 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
   const approvals = createApprovals()
   const listeners = new Set<() => void>()
   let state: SessionState = {
-    phase: 'no-account',
-    account: null,
+    phase: 'not-connected',
+    grant: null,
     error: null,
     chat: null,
     models: [],
@@ -270,7 +285,7 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
   // answer is acted on. The controller closes the window it belongs to.
   let attempt = 0
   let attemptAbort: AbortController | null = null
-  // A client holds the account's lock (`startClient`) until it is stopped,
+  // A client holds the grant's lock (`startClient`) until it is stopped,
   // and a start that has not yet answered may hold it too. A start made
   // before they let go would read this tab's own client as another tab's
   // and fail, as React's StrictMode remount or a Forget then Connect would.
@@ -278,8 +293,10 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
   let releasing = 0
   let released: Promise<void> = Promise.resolve()
   let opening: Promise<unknown> | null = null
-  // The balance's late re-reads; cleared by every stop.
-  const balanceTimers = new Set<ReturnType<typeof setTimeout>>()
+  // The late re-reads of the grant; cleared by every stop.
+  const lateReads = new Set<ReturnType<typeof setTimeout>>()
+  // Numbers listings of the models: only the newest one's answer is kept.
+  let modelsRead = 0
   // The next reading of the slots, while one is held.
   let slotsTimer: ReturnType<typeof setTimeout> | null = null
   // Numbers slot readings: only the newest one's answer is kept.
@@ -356,14 +373,15 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     }
   }
 
-  async function start(account: AppAccount): Promise<void> {
+  /** `approved`: the user approved `grant` in ZeroSignal a moment ago. */
+  async function start(grant: AppGrant, approved = false): Promise<void> {
     const mine = ++generation
     starting?.abort()
     const controller = new AbortController()
     starting = controller
     set({
       phase: 'starting',
-      account,
+      grant,
       error: null,
       chat: null,
       models: [],
@@ -377,7 +395,7 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       await released
       if (mine !== generation) return
     }
-    const pending = deps.startClient(account, controller.signal)
+    const pending = deps.startClient(grant, controller.signal)
     // Registered before the await below, so it runs first: a client that
     // arrives after a stop is stopped here, and never used.
     opening = pending.then(
@@ -395,9 +413,13 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     if (mine !== generation) return
     opening = null
     client = started
+    if (approved) {
+      await deps.waitForGrant(started, controller.signal)
+      if (mine !== generation) return
+    }
     void refreshBalance()
 
-    let models: Awaited<ReturnType<typeof loadModels>>
+    let models: Models
     try {
       models = await deps.loadModels(started, controller.signal)
     } catch (err) {
@@ -409,12 +431,15 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       return
     }
     if (mine !== generation) return
-    if (!models.default) {
-      set({ phase: 'no-model' })
-      return
-    }
+    if (models.default) openChat(started, models, models.default)
+    else set({ phase: 'no-model' })
+    if (approved) readAgainAsItLands(refreshGrant)
+  }
+
+  function openChat(c: Client, models: Models, first: AssistantModel): void {
+    const mine = generation
     const chat = deps.createChat({
-      client: started,
+      client: c,
       model: currentModel,
       web: () => state.web,
       tools,
@@ -422,7 +447,9 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       // was made.
       context: () => contextPack(opts.store.get(), opts.month(), new Date()),
       onSettled: () => {
-        if (mine === generation) balanceAfterPayment(mine)
+        if (mine !== generation) return
+        void refreshBalance()
+        readAgainAsItLands(refreshBalance)
       },
     })
     seenProblems = new Set()
@@ -432,23 +459,23 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
       phase: 'ready',
       chat,
       models: models.choices,
-      modelId: models.default.id,
+      modelId: first.id,
     })
     void refreshSlots()
   }
 
   /**
-   * Reads the balance now, then again as the payment lands (see
+   * Reads again as a payment or a change to the grant lands (see
    * `BALANCE_REREAD_MS`). Reads for a session since replaced are dropped.
    */
-  function balanceAfterPayment(mine: number): void {
-    void refreshBalance()
+  function readAgainAsItLands(read: () => Promise<void>): void {
+    const mine = generation
     for (const ms of BALANCE_REREAD_MS) {
       const timer = setTimeout(() => {
-        balanceTimers.delete(timer)
-        if (mine === generation) void refreshBalance()
+        lateReads.delete(timer)
+        if (mine === generation) void read()
       }, ms)
-      balanceTimers.add(timer)
+      lateReads.add(timer)
     }
   }
 
@@ -575,8 +602,8 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     chat?.clear()
     const old = client
     client = null
-    for (const timer of balanceTimers) clearTimeout(timer)
-    balanceTimers.clear()
+    for (const timer of lateReads) clearTimeout(timer)
+    lateReads.clear()
     clearSlotsTimer()
     slotsRead++
     set({ chat: null, slots: null })
@@ -597,51 +624,85 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
   }
 
   /**
-   * Stops, then starts `account` unless something else (a Forget, another
+   * Stops, then starts `grant` unless something else (a Forget, another
    * start) took over the session while the stop was under way.
    */
   async function restart(
-    account: AppAccount,
+    grant: AppGrant,
     change: Partial<SessionState> = {},
+    approved = false,
   ): Promise<void> {
     const stopped = stop()
     // Read after stop() has bumped it: any later change is someone else's.
     const mine = generation
-    set({ phase: 'starting', account, error: null, ...change })
+    set({ phase: 'starting', grant, error: null, ...change })
     await stopped
     if (mine !== generation) return
-    await start(account)
+    await start(grant, approved)
   }
+
+  /** The client runs, whether or not it has a model to use. */
+  const running = () => state.phase === 'ready' || state.phase === 'no-model'
 
   async function onConnected(
     result: Extract<ConnectResult, { kind: 'approved' }>,
   ): Promise<void> {
-    const next = deps.toAppAccount(result)
-    const notice = deps.saveAccount(next) ? null : NOT_KEPT
-    const usable = state.phase === 'ready' || state.phase === 'no-model'
-    if (client && usable && state.account?.address === next.address) {
-      // The same account, topped up: the conversation carries on.
-      set({ account: next, connect: closedForm, notice })
-      void refreshBalance()
+    const next = deps.toAppGrant(result)
+    const notice = deps.saveGrant(next) ? null : NOT_KEPT
+    if (client && running() && state.grant?.token === next.token) {
+      // The same grant, with more money or other operators: the conversation
+      // carries on.
+      set({ connect: closedForm, notice })
+      void refreshGrant()
+      readAgainAsItLands(refreshGrant)
       return
     }
-    // A new account: the first connect, or the one after a switch-off. The
-    // old client can take seconds to finish sending its payments, so the
-    // panel says it is starting meanwhile.
-    await restart(next, { notice, connect: closedForm })
+    // A new grant: the first connect, or the one after a switch-off. The old
+    // client can take seconds to finish sending its payments, so the panel
+    // says it is starting meanwhile.
+    await restart(next, { notice, connect: closedForm }, true)
+  }
+
+  async function refreshGrant(): Promise<void> {
+    const c = client
+    const mine = ++modelsRead
+    // First, since the SDK lists models by its last read of the grant.
+    await refreshBalance()
+    if (!c || client !== c || !running()) return
+    let models: Models
+    try {
+      models = await deps.loadModels(c)
+    } catch (err) {
+      // The models already listed still stand; an answer says so if one
+      // can't be used.
+      console.warn('Listing the models again failed:', err)
+      return
+    }
+    if (client !== c || mine !== modelsRead || !running()) return
+    if (state.phase === 'no-model') {
+      if (models.default) openChat(c, models, models.default)
+      return
+    }
+    // None to use now empties the list and leaves the conversation: an answer
+    // under way, or one waiting on an approval, goes on.
+    const kept =
+      !models.default || models.choices.some((m) => m.id === state.modelId)
+    set({
+      models: models.choices,
+      modelId: kept ? state.modelId : models.default!.id,
+    })
   }
 
   async function refreshBalance(): Promise<void> {
     const c = client
-    const account = state.account
-    if (!c || !account) return
+    if (!c) return
     // A re-read keeps showing the last balance rather than flashing "…".
     if (state.balance.kind !== 'ok') set({ balance: { kind: 'reading' } })
     try {
-      const micro = await deps.readBalance(c, account.address)
+      const micro = await deps.readBalance(c)
       if (client !== c) return
       if (micro === null) {
-        set({ balance: { kind: 'closed' }, connect: openForm('closed') })
+        set({ balance: { kind: 'off' }, connect: openForm('off') })
         return
       }
       set({ balance: { kind: 'ok', micro } })
@@ -663,11 +724,11 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     network: deps.network,
 
     init() {
-      const saved = deps.loadAccount(deps.network)
+      const saved = deps.loadGrant(deps.network)
       if (saved) {
         void start(saved)
       } else {
-        set({ phase: 'no-account', connect: openForm('first') })
+        set({ phase: 'not-connected', connect: openForm('first') })
       }
     },
 
@@ -731,28 +792,26 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     },
 
     hideConnect() {
-      // With no usable account the form is all there is to show.
-      if (!state.account || state.balance.kind === 'closed') return
+      // With no usable grant the form is all there is to show.
+      if (!state.grant || state.balance.kind === 'off') return
       // A window still open stays open: its answer is still acted on.
       set({ connect: { ...state.connect, open: false } })
     },
 
     retry() {
-      const account = state.account
-      if (!account) return
-      void restart(account)
+      if (state.grant) void restart(state.grant)
     },
 
     async forget() {
-      // The page lets go of the account at once; the old client finishes
+      // The page lets go of the grant at once; the old client finishes
       // sending its payments behind it. A ZeroSignal window still open is
-      // closed, so an approval in it can't bring an account back.
+      // closed, so an approval in it can't bring the grant back.
       endAttempt()
       const stopped = stop()
-      deps.forgetAccount()
+      deps.forgetGrant()
       set({
-        phase: 'no-account',
-        account: null,
+        phase: 'not-connected',
+        grant: null,
         error: null,
         models: [],
         modelId: null,
@@ -764,6 +823,7 @@ export function createAssistantSession(opts: SessionOptions): AssistantSession {
     },
 
     refreshBalance,
+    refreshGrant,
 
     setModel(id) {
       if (state.models.some((m) => m.id === id)) set({ modelId: id })

@@ -9,7 +9,6 @@ import {
   parseAmount,
   rateLabel,
   rateShort,
-  shortAddress,
   statusWords,
 } from './format'
 
@@ -61,14 +60,10 @@ describe('formatCost', () => {
   })
 })
 
-it('formats tokens and addresses', () => {
+it('formats tokens', () => {
   expect(formatTokens({ input: 14212, output: 388 })).toBe(
     '14,212 tokens in, 388 out',
   )
-  expect(shortAddress('Q7ZK2N4XWLRV5HMEJ3TCYBUPDA6FG2SQ5NK7WXR4L')).toBe(
-    'Q7ZK2N…XR4L',
-  )
-  expect(shortAddress('SHORT')).toBe('SHORT')
 })
 
 it('words every status, and none while the answer streams', () => {

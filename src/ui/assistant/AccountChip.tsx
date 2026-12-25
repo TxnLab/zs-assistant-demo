@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react'
 
+import { grantNumber } from '../../zs'
 import { useAssistantPanel } from '../AssistantPanel'
 import { CONNECT_AMOUNT_ID } from './ConnectForm'
-import { formatBalance, formatExactBalance, shortAddress } from './format'
+import { formatBalance, formatExactBalance } from './format'
 import type { Balance } from './session'
 import { useSession, useSessionState } from './session-context'
 
@@ -10,8 +11,8 @@ function balanceText(b: Balance): string {
   switch (b.kind) {
     case 'ok':
       return formatBalance(b.micro)
-    case 'closed':
-      return 'Closed'
+    case 'off':
+      return 'Off'
     case 'error':
       return 'Balance?'
     default:
@@ -42,12 +43,12 @@ export function AccountChip() {
   const forgot = useRef(false)
 
   useEffect(() => {
-    if (state.account || !forgot.current) return
+    if (state.grant || !forgot.current) return
     forgot.current = false
     connectRef.current?.focus()
-  }, [state.account])
+  }, [state.grant])
 
-  if (!state.account) {
+  if (!state.grant) {
     return (
       <button
         ref={connectRef}
@@ -66,7 +67,7 @@ type View = 'closed' | 'menu' | 'forget'
 
 function AccountMenu({ onForget }: { onForget: () => void }) {
   const session = useSession()
-  const { account, balance } = useSessionState()
+  const { grant, balance } = useSessionState()
   const reveal = useRevealConnect()
   const [view, setView] = useState<View>('closed')
   const rootRef = useRef<HTMLDivElement>(null)
@@ -91,7 +92,7 @@ function AccountMenu({ onForget }: { onForget: () => void }) {
     }
   }, [view])
 
-  if (!account) return null
+  if (!grant) return null
   const text = balanceText(balance)
 
   return (
@@ -99,10 +100,10 @@ function AccountMenu({ onForget }: { onForget: () => void }) {
       <button
         ref={buttonRef}
         type="button"
-        className={`chip${balance.kind === 'closed' ? ' chip--closed' : ''}`}
+        className={`chip${balance.kind === 'off' ? ' chip--closed' : ''}`}
         aria-expanded={view !== 'closed'}
         aria-controls={`${ids}-panel`}
-        aria-label={`App account, balance ${text}`}
+        aria-label={`Set aside for this app: ${text}`}
         onClick={() => setView(view === 'closed' ? 'menu' : 'closed')}
       >
         <span className="chip-dot" aria-hidden="true" />
@@ -113,18 +114,18 @@ function AccountMenu({ onForget }: { onForget: () => void }) {
           {view === 'menu' ? (
             <>
               <div className="account-summary">
-                <p className="account-label">App account</p>
+                <p className="account-label">Set aside for this app</p>
                 <p className="account-balance num">
                   {balance.kind === 'ok'
                     ? formatBalance(balance.micro)
-                    : balance.kind === 'closed'
-                      ? 'Closed'
+                    : balance.kind === 'off'
+                      ? 'Switched off'
                       : balance.kind === 'error'
                         ? 'Couldn’t read the balance'
                         : 'Reading…'}
                 </p>
-                <p className="account-address" title={account.address}>
-                  {shortAddress(account.address)}
+                <p className="account-grant">
+                  Spending grant {grantNumber(grant)}
                 </p>
                 {/* Exact, as the chip's cents can't be set beside an answer
                     that cost a fraction of one. */}
@@ -151,7 +152,7 @@ function AccountMenu({ onForget }: { onForget: () => void }) {
                 className="menu-item menu-item--danger"
                 onClick={() => setView('forget')}
               >
-                Forget this account…
+                Disconnect…
               </button>
             </>
           ) : (
@@ -162,11 +163,11 @@ function AccountMenu({ onForget }: { onForget: () => void }) {
               aria-describedby={`${ids}-desc`}
             >
               <p className="menu-confirm-title" id={`${ids}-title`}>
-                Forget this app’s account on this device?
+                Disconnect ZeroSignal on this device?
               </p>
               <p className="menu-confirm-desc" id={`${ids}-desc`}>
-                The money stays in the account. Connect again to use it, or
-                switch the app off in ZeroSignal → Settings → App accounts to
+                The money stays set aside for this app. Connect again to use it,
+                or switch the app off in ZeroSignal → Settings → App accounts to
                 get it back.
               </p>
               <div className="menu-confirm-actions">
@@ -190,7 +191,7 @@ function AccountMenu({ onForget }: { onForget: () => void }) {
                     void session.forget()
                   }}
                 >
-                  Forget
+                  Disconnect
                 </button>
               </div>
             </div>

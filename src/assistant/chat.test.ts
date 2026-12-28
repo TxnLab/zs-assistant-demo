@@ -390,13 +390,13 @@ describe('the answer', () => {
     it('uses the SDK error’s line for a failed answer', async () => {
       const funds = new ZsError({
         kind: 'funds',
-        code: 'insufficient_funds',
+        code: 'grant_balance_too_low',
         message: 'no money',
         paid: false,
       })
       expect(
         await problem(answer({ text: '', ended: 'failed', error: funds })),
-      ).toMatch(/can’t pay for this answer/)
+      ).toMatch(/isn’t enough left/)
       expect(
         await problem(
           answer({ text: '', ended: 'failed', error: new Error('x') }),

@@ -13,10 +13,10 @@ function networkNote(network: string): string {
 
 export function ConnectForm() {
   const session = useSession()
-  const { connect, account, balance } = useSessionState()
+  const { connect, grant, balance } = useSessionState()
   const [amount, setAmount] = useState('0.50')
   const ids = useId()
-  const canCancel = account !== null && balance.kind !== 'closed'
+  const canCancel = grant !== null && balance.kind !== 'off'
   const failed =
     connect.message !== null && !connect.busy && connect.message !== ''
 
@@ -42,9 +42,9 @@ export function ConnectForm() {
             only when you approve.
           </p>
           <p>
-            Each answer is paid, a fraction of a cent at a time, from an account
-            you fund for this app through ZeroSignal. There is no key to paste
-            and nothing to sign up for here.
+            Each answer is paid, a fraction of a cent at a time, from money you
+            set aside for this app in ZeroSignal. There is no key to paste and
+            nothing to sign up for here.
           </p>
         </>
       )}
@@ -54,19 +54,19 @@ export function ConnectForm() {
             Add money
           </h3>
           <p>
-            Set the balance you want the app’s account to have. ZeroSignal shows
-            what that takes from your account before you approve.
+            Set the balance you want this app to have. ZeroSignal shows what
+            that takes from your account before you approve.
           </p>
         </>
       )}
-      {connect.reason === 'closed' && (
+      {connect.reason === 'off' && (
         <>
           <h3 className="connect-title" id={`${ids}-title`}>
-            This app’s account is closed
+            This app is switched off
           </h3>
           <p>
-            If you switched the app off in ZeroSignal, connect again to give it
-            a new one.
+            It was switched off in ZeroSignal, so it can’t pay for answers.
+            Connect again to set money aside for it.
           </p>
         </>
       )}
@@ -103,8 +103,8 @@ export function ConnectForm() {
         {connect.message}
       </p>
       <p className="connect-note" id={`${ids}-note`}>
-        {networkNote(account?.network ?? session.network)} ZeroSignal opens in a
-        new window; you approve the amount there.
+        {networkNote(grant?.network ?? session.network)} ZeroSignal opens in a
+        new window; you pick who it can pay and approve the amount there.
       </p>
       {canCancel && (
         <button

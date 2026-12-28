@@ -131,7 +131,7 @@ function reason(err: unknown): string {
 /**
  * An answer from `opts.model`, which may call `opts.tools` for up to
  * MAX_ROUNDS rounds before it must answer. Rounds run one at a time, each
- * paced to the account's ticket slots by `ask`. Never throws: a failed turn
+ * paced to the grant's ticket slots by `ask`. Never throws: a failed turn
  * ends the answer with what it had, and a tool's failure is the model's to
  * read.
  */

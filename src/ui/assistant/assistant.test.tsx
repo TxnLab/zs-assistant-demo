@@ -1,4 +1,4 @@
-import type { Client } from '@txnlab/zerosignal'
+import { type Client, newGrantToken } from '@txnlab/zerosignal'
 import type { ConnectResult } from '@txnlab/zerosignal/connect'
 import {
   act,
@@ -14,8 +14,8 @@ import { App } from '../../App'
 import { createChat } from '../../assistant'
 import type { Chat, ChatState, ChatTurn } from '../../assistant'
 import { createStore, searchTransactions } from '../../data'
-import { AccountInUseError, errorLine } from '../../zs'
-import type { AppAccount, AssistantModel, ToolAnswer } from '../../zs'
+import { GrantInUseError, errorLine } from '../../zs'
+import type { AppGrant, AssistantModel, ToolAnswer } from '../../zs'
 import type { askWithTools } from '../../zs'
 import { clearHighlights, isHighlighted } from '../highlight'
 import { STARTERS } from './Conversation'
@@ -24,13 +24,10 @@ import type { SessionDeps, SlotReading } from './session'
 
 const today = () => new Date(2026, 11, 10)
 
-const ADDRESS = 'Q7ZK2N4XWLRV5HMEJ3TCYBUPDA6FG2SQ5NK7WXR4L2M3VH6PJCYTEU4MBA'
-const account: AppAccount = {
-  network: 'mainnet',
-  address: ADDRESS,
-  generation: 1,
-  seed: new Uint8Array(32),
-}
+const tokenOf = (grantId: string) =>
+  newGrantToken({ network: 'mainnet' }, grantId).token
+const TOKEN = tokenOf('12')
+const grant: AppGrant = { network: 'mainnet', token: TOKEN }
 
 const models: AssistantModel[] = [
   {
@@ -53,15 +50,11 @@ const models: AssistantModel[] = [
   },
 ]
 
-function approved(address = ADDRESS): ConnectResult {
-  return {
-    kind: 'approved',
-    network: 'mainnet',
-    address,
-    generation: 1,
-    seed: new Uint8Array(32),
-  } as unknown as ConnectResult
-}
+const approved = (grantToken = TOKEN): ConnectResult => ({
+  kind: 'approved',
+  network: 'mainnet',
+  grantToken,
+})
 
 function answer(over: Partial<ToolAnswer> = {}): ToolAnswer {
   const cost = over.cost === undefined ? 2140 : over.cost
@@ -104,17 +97,13 @@ function setup(over: Partial<SessionDeps> = {}) {
   const deps: SessionDeps = {
     network: 'mainnet',
     openConnect: vi.fn(() => new Promise<ConnectResult>(() => {})),
-    toAppAccount: (r) => ({
-      network: r.network,
-      address: r.address,
-      generation: r.generation,
-      seed: r.seed,
-    }),
-    loadAccount: vi.fn(() => account),
-    saveAccount: vi.fn(() => true),
-    forgetAccount: vi.fn(),
+    toAppGrant: (r) => ({ network: r.network, token: r.grantToken }),
+    loadGrant: vi.fn(() => grant),
+    saveGrant: vi.fn(() => true),
+    forgetGrant: vi.fn(),
     startClient: vi.fn(async () => client),
     stopClient: vi.fn(async () => {}),
+    waitForGrant: vi.fn(async () => {}),
     loadModels: vi.fn(async () => ({ choices: models, default: models[0] })),
     readBalance: vi.fn(async () => 4_213_870n),
     readSlots: vi.fn(async () => ({ size: 2, open: 0, freeAt: null })),
@@ -153,7 +142,7 @@ afterEach(() => {
 
 describe('connecting', () => {
   it('explains itself and checks the amount before opening ZeroSignal', async () => {
-    const { deps } = setup({ loadAccount: vi.fn(() => null) })
+    const { deps } = setup({ loadGrant: vi.fn(() => null) })
     expect(
       screen.getByRole('heading', { name: 'Ask about your spending' }),
     ).toBeInTheDocument()
@@ -175,7 +164,7 @@ describe('connecting', () => {
   })
 
   it('opens ZeroSignal inside the click, before anything is awaited', () => {
-    const { deps } = setup({ loadAccount: vi.fn(() => null) })
+    const { deps } = setup({ loadGrant: vi.fn(() => null) })
     fireEvent.change(screen.getByRole('textbox', { name: 'Start with' }), {
       target: { value: '2.5' },
     })
@@ -214,7 +203,7 @@ describe('connecting', () => {
     ],
   ])('says what happened: %j', async (result, words) => {
     setup({
-      loadAccount: vi.fn(() => null),
+      loadGrant: vi.fn(() => null),
       openConnect: vi.fn(async () => result as ConnectResult),
     })
     fireEvent.click(screen.getByRole('button', { name: 'Connect ZeroSignal' }))
@@ -228,7 +217,7 @@ describe('connecting', () => {
 
   it('reports a failed connect', async () => {
     setup({
-      loadAccount: vi.fn(() => null),
+      loadGrant: vi.fn(() => null),
       openConnect: vi.fn(async () => {
         throw new Error('network down')
       }),
@@ -239,25 +228,23 @@ describe('connecting', () => {
     ).toBeInTheDocument()
   })
 
-  it('saves an approved account and starts the assistant', async () => {
+  it('saves an approved grant and starts the assistant', async () => {
     const { deps } = setup({
-      loadAccount: vi.fn(() => null),
+      loadGrant: vi.fn(() => null),
       openConnect: vi.fn(async () => approved()),
     })
     fireEvent.click(screen.getByRole('button', { name: 'Connect ZeroSignal' }))
     await ready()
-    expect(deps.saveAccount).toHaveBeenCalledWith(
-      expect.objectContaining({ address: ADDRESS }),
-    )
+    expect(deps.saveGrant).toHaveBeenCalledWith(grant)
     expect(deps.startClient).toHaveBeenCalledTimes(1)
     expect(
-      screen.getByRole('button', { name: 'App account, balance $4.21' }),
+      screen.getByRole('button', { name: 'Set aside for this app: $4.21' }),
     ).toBeInTheDocument()
   })
 
   it('puts focus in the question box once connected', async () => {
     const { user } = setup({
-      loadAccount: vi.fn(() => null),
+      loadGrant: vi.fn(() => null),
       openConnect: vi.fn(async () => approved()),
     })
     await user.click(screen.getByRole('button', { name: 'Connect ZeroSignal' }))
@@ -265,15 +252,15 @@ describe('connecting', () => {
     await waitFor(() => expect(question()).toHaveFocus())
   })
 
-  it('warns when the browser would not keep the key', async () => {
+  it('warns when the browser would not keep the grant', async () => {
     setup({
-      loadAccount: vi.fn(() => null),
+      loadGrant: vi.fn(() => null),
       openConnect: vi.fn(async () => approved()),
-      saveAccount: vi.fn(() => false),
+      saveGrant: vi.fn(() => false),
     })
     fireEvent.click(screen.getByRole('button', { name: 'Connect ZeroSignal' }))
     expect(
-      await screen.findByText(/would not save the app’s key/),
+      await screen.findByText(/would not save the connection/),
     ).toBeInTheDocument()
   })
 })
@@ -299,7 +286,7 @@ describe('starting', () => {
   })
 
   it('says when another tab runs the assistant, and offers Try again', async () => {
-    const err = new AccountInUseError()
+    const err = new GrantInUseError()
     setup({ startClient: vi.fn(async () => Promise.reject(err)) })
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent(errorLine(err))
@@ -313,17 +300,18 @@ describe('starting', () => {
     expect(
       await screen.findByText('No model is available right now'),
     ).toBeInTheDocument()
+    expect(screen.getByText(/operators you picked/)).toHaveTextContent(
+      'You can pick others in ZeroSignal → Settings → App accounts.',
+    )
   })
 
-  it('offers Connect again when the account is closed', async () => {
+  it('offers Connect again when the app is switched off', async () => {
     setup({ readBalance: vi.fn(async () => null) })
     expect(
-      await screen.findByRole('heading', {
-        name: 'This app’s account is closed',
-      }),
+      await screen.findByRole('heading', { name: 'This app is switched off' }),
     ).toBeInTheDocument()
     expect(
-      screen.getByRole('button', { name: 'App account, balance Closed' }),
+      screen.getByRole('button', { name: 'Set aside for this app: Off' }),
     ).toBeInTheDocument()
     expect(
       screen.queryByRole('textbox', { name: 'Ask the assistant' }),
@@ -769,20 +757,20 @@ describe('approvals', () => {
   })
 })
 
-describe('the account chip', () => {
-  it('shows the balance and the address', async () => {
+describe('the balance chip', () => {
+  it('shows the balance and the grant’s number, and never the token', async () => {
     const { user } = setup()
     await ready()
     await user.click(
-      screen.getByRole('button', { name: 'App account, balance $4.21' }),
+      screen.getByRole('button', { name: 'Set aside for this app: $4.21' }),
     )
-    const address = screen.getByText('Q7ZK2N…4MBA')
-    expect(address).toHaveAttribute('title', ADDRESS)
-    // To the last unit, under the address: answers cost fractions of a cent.
+    expect(screen.getByText('Spending grant 12')).toBeInTheDocument()
+    expect(document.body.innerHTML).not.toContain(TOKEN)
+    // To the last unit, under the number: answers cost fractions of a cent.
     expect(screen.getByText('4.213870 USDC')).toBeInTheDocument()
   })
 
-  it('Add money for the same account keeps the conversation', async () => {
+  it('Add money for the same grant keeps the conversation', async () => {
     const { user, deps, calls } = setup({
       openConnect: vi.fn(async () => approved()),
     })
@@ -790,16 +778,18 @@ describe('the account chip', () => {
     await ask(user, 'Hi')
     await act(async () => calls[0].resolve(answer()))
     await user.click(
-      screen.getByRole('button', { name: 'App account, balance $4.21' }),
+      screen.getByRole('button', { name: 'Set aside for this app: $4.21' }),
     )
     await user.click(screen.getByRole('button', { name: 'Add money' }))
     expect(
-      screen.getByText(/Set the balance you want the app’s account to have/),
+      screen.getByText(/Set the balance you want this app to have/),
     ).toBeInTheDocument()
     vi.mocked(deps.readBalance).mockResolvedValue(9_000_000n)
     fireEvent.click(screen.getByRole('button', { name: 'Add money' }))
     expect(
-      await screen.findByRole('button', { name: 'App account, balance $9.00' }),
+      await screen.findByRole('button', {
+        name: 'Set aside for this app: $9.00',
+      }),
     ).toBeInTheDocument()
     expect(deps.startClient).toHaveBeenCalledTimes(1)
     expect(deps.stopClient).not.toHaveBeenCalled()
@@ -813,7 +803,7 @@ describe('the account chip', () => {
     const { user, deps } = setup()
     await ready()
     await user.click(
-      screen.getByRole('button', { name: 'App account, balance $4.21' }),
+      screen.getByRole('button', { name: 'Set aside for this app: $4.21' }),
     )
     await user.click(screen.getByRole('button', { name: 'Add money' }))
     fireEvent.change(screen.getByRole('textbox', { name: 'Balance to have' }), {
@@ -832,7 +822,7 @@ describe('the account chip', () => {
     const { user } = setup()
     await ready()
     await user.click(
-      screen.getByRole('button', { name: 'App account, balance $4.21' }),
+      screen.getByRole('button', { name: 'Set aside for this app: $4.21' }),
     )
     await user.click(screen.getByRole('button', { name: 'Add money' }))
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
@@ -840,47 +830,44 @@ describe('the account chip', () => {
     await waitFor(() => expect(question()).toHaveFocus())
   })
 
-  it('a new account restarts the session', async () => {
+  it('a new grant restarts the session', async () => {
+    const next = tokenOf('13')
     const { user, deps } = setup({
-      openConnect: vi.fn(async () => approved('NEWADDRESS234567890')),
+      openConnect: vi.fn(async () => approved(next)),
     })
     await ready()
     await user.click(
-      screen.getByRole('button', { name: 'App account, balance $4.21' }),
+      screen.getByRole('button', { name: 'Set aside for this app: $4.21' }),
     )
     await user.click(screen.getByRole('button', { name: 'Add money' }))
     fireEvent.click(screen.getByRole('button', { name: 'Add money' }))
     await waitFor(() => expect(deps.startClient).toHaveBeenCalledTimes(2))
     expect(deps.stopClient).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(deps.startClient).mock.calls[1][0].address).toBe(
-      'NEWADDRESS234567890',
-    )
+    expect(vi.mocked(deps.startClient).mock.calls[1][0].token).toBe(next)
     await ready()
   })
 
-  it('forgets the account after asking', async () => {
+  it('disconnects after asking', async () => {
     const { user, deps } = setup()
     await ready()
     await user.click(
-      screen.getByRole('button', { name: 'App account, balance $4.21' }),
+      screen.getByRole('button', { name: 'Set aside for this app: $4.21' }),
     )
-    await user.click(
-      screen.getByRole('button', { name: 'Forget this account…' }),
-    )
+    await user.click(screen.getByRole('button', { name: 'Disconnect…' }))
     expect(screen.getByRole('alertdialog')).toHaveTextContent(
-      'Forget this app’s account on this device?The money stays in the account. Connect again to use it, or switch the app off in ZeroSignal → Settings → App accounts to get it back.',
+      'Disconnect ZeroSignal on this device?The money stays set aside for this app. Connect again to use it, or switch the app off in ZeroSignal → Settings → App accounts to get it back.',
     )
-    await user.click(screen.getByRole('button', { name: 'Forget' }))
+    await user.click(screen.getByRole('button', { name: 'Disconnect' }))
     expect(
       await screen.findByRole('heading', { name: 'Ask about your spending' }),
     ).toBeInTheDocument()
-    expect(deps.forgetAccount).toHaveBeenCalled()
+    expect(deps.forgetGrant).toHaveBeenCalled()
     expect(deps.stopClient).toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Connect' })).toHaveFocus()
   })
 
-  it('Connect, with no account, brings the form into view', async () => {
-    const { user } = setup({ loadAccount: vi.fn(() => null) })
+  it('Connect, before a first grant, brings the form into view', async () => {
+    const { user } = setup({ loadGrant: vi.fn(() => null) })
     const raf = vi
       .spyOn(window, 'requestAnimationFrame')
       .mockImplementation((cb) => {
@@ -964,6 +951,41 @@ function stoppedTurn(costMicroUsdc: number | null): ChatTurn {
   }
 }
 
+it('keeps the conversation and takes no question when the operators picked now serve no usable model', async () => {
+  const loadModels = vi
+    .fn<SessionDeps['loadModels']>()
+    .mockResolvedValueOnce({ choices: models, default: models[0] })
+    .mockResolvedValue({ choices: [], default: null })
+  const { user, calls } = setup({
+    loadModels,
+    openConnect: vi.fn(async () => ({
+      kind: 'approved' as const,
+      network: grant.network,
+      grantToken: grant.token,
+    })),
+  })
+  await ready()
+  await ask(user, 'Where does it go?')
+  calls[0].resolve(answer())
+  await screen.findByText('Groceries, mostly.')
+
+  await user.click(
+    screen.getByRole('button', { name: 'Set aside for this app: $4.21' }),
+  )
+  await user.click(screen.getByRole('button', { name: 'Add money' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Add money' }))
+  await screen.findByText('No model is available right now')
+  expect(screen.getByText('Groceries, mostly.')).toBeInTheDocument()
+  expect(
+    screen.queryByRole('textbox', { name: 'Ask the assistant' }),
+  ).toBeNull()
+
+  loadModels.mockResolvedValue({ choices: models, default: models[0] })
+  await user.click(screen.getByRole('button', { name: 'Check again' }))
+  await waitFor(() => expect(question()).toBeEnabled())
+  expect(screen.queryByText('No model is available right now')).toBeNull()
+})
+
 describe('held ticket slots', () => {
   afterEach(() => vi.useRealTimers())
 
@@ -973,9 +995,8 @@ describe('held ticket slots', () => {
     freeAt,
   })
   const BOTH =
-    /^Questions are paused for nowEarlier answers were cut off before they could be paid for\. This app’s account can hold 2 at a time, and both are held /
-  const ONE =
-    /^An earlier answer was cut off before it could be paid for, so answers will be slower /
+    /^Questions are paused for nowEarlier answers were cut off before they could be paid for\. This app can have 2 open at a time, and both are held /
+  const ONE = /^An earlier answer was cut off before it could be paid for\. /
 
   async function typed(user: ReturnType<typeof userEvent.setup>) {
     await user.type(question(), 'Hi')
@@ -994,19 +1015,23 @@ describe('held ticket slots', () => {
     expect(screen.getByRole('button', { name: STARTERS[0] })).toBeDisabled()
   })
 
-  it('says until the tickets expire when the chain gave no time', async () => {
+  // A ticket whose node went away for good has no time left to give either,
+  // and only the user can free it.
+  it('says where to free them when the journal gave no time', async () => {
     setup({ readSlots: vi.fn(async () => reading(2, null)) })
     expect(
       await screen.findByText(/^Earlier answers were cut off/),
     ).toHaveTextContent(
-      'both are held until their tickets expire. This clears by itself.',
+      'both are held. This usually clears by itself in minutes. If it doesn’t, free them in ZeroSignal → Settings → App accounts.',
     )
   })
 
   it('one held is a quiet line, and Send still works', async () => {
     const { user } = setup({ readSlots: vi.fn(async () => reading(1, null)) })
     const line = await screen.findByText(ONE)
-    expect(line).toHaveTextContent(/slower until its ticket expires\.$/)
+    expect(line).toHaveTextContent(
+      /If it doesn’t, free it in ZeroSignal → Settings → App accounts\.$/,
+    )
     expect(screen.queryByText(/^Earlier answers were cut off/)).toBeNull()
     expect(await typed(user)).toBeEnabled()
   })

@@ -11,7 +11,7 @@ app it is.
 ## Read first
 
 1. [ZeroSignal Connect](https://docs.zerosignal.ai/building-apps/connect):
-   what an app account is, `connect()`, building a `Client`, and sending one
+   what a spending grant is, `connect()`, building a `Client`, and sending one
    paid request.
 2. [Build an assistant into your app](https://docs.zerosignal.ai/building-apps/assistant):
    tools, approvals, costs and ticket slots, explained with this repository's
@@ -30,9 +30,12 @@ is what runs at <https://zs-assistant-demo.vercel.app>.
   goes with each question.
 - What it may change, and which changes need the user's approval. Unless told
   otherwise, every change does.
-- Where the app account's key is kept (rule 3 below).
+- Where the grant token is kept (rule 3 below).
 - The name users will see in the ZeroSignal window, and the balance to
   suggest. This app suggests $0.50.
+- Whether the app needs particular models. Pass their ids to `openConnect` as
+  `models`, and the window has the user pick an operator that serves one. This
+  app works with any model that uses tools, so it passes none.
 - The HTTPS address the app will be tested on.
 
 ## What you can't test yourself
@@ -42,8 +45,8 @@ is what runs at <https://zs-assistant-demo.vercel.app>.
 - **`localhost` can't connect on mainnet**, and neither can an IP address. A
   real connect needs the app served over HTTPS: a deployment, or a tunnel to
   the developer's machine.
-- **The account belongs to the origin.** A new preview URL for each deployment
-  is a new account to fund each time. Test on one stable address.
+- **The grant belongs to the origin.** A new preview URL for each deployment is
+  a new grant to fund each time. Test on one stable address.
 
 So build and unit-test against a fake `Client` (`src/zs/testing.ts`, and the
 tests beside each file, show how), then give the developer the list under
@@ -55,8 +58,10 @@ tests beside each file, show how), then give the developer the list under
 no UI framework: its only dependencies are `@txnlab/zerosignal` and
 `algosdk`. Copy the directory whole, tests included, and change three things:
 
-- **The names that start `zs-assistant-demo:`** in `account.ts`, `journal.ts`
-  and `client.ts` (two storage keys and a lock name). Use your app's name.
+- **The names that start `zs-assistant-demo:`** in `grant.ts`, `journal.ts` and
+  `client.ts` (two storage keys and a lock name). Use your app's name. Drop
+  `OLD_KEY` in `grant.ts`, which only cleans up after an older version of this
+  app.
 - **The two `import.meta.env` reads in `client.ts`**, for the network and the
   Connect window's address. Outside Vite, read them from your own build-time
   configuration. Never take the Connect address from the page's URL.
@@ -66,15 +71,16 @@ no UI framework: its only dependencies are `@txnlab/zerosignal` and
 It already does the things that are easy to get wrong. Keep them when you
 change it:
 
-| What it does                                                                                                                            | Where          |
-| --------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| Opens the Connect window; builds the `Client` with `CONNECT_CLIENT_CONFIG`, a ticket journal and a cap on what one ticket may set aside | `client.ts`    |
-| Lets one tab at a time use an account                                                                                                   | `client.ts`    |
-| Sends one paid turn with an output limit, and reads a stopped turn to its end so that it settles                                        | `turn.ts`      |
-| Runs the tool loop, with a bound on rounds and on calls per round                                                                       | `tool-loop.ts` |
-| Makes each turn wait for a free ticket slot                                                                                             | `slots.ts`     |
-| Picks the models, and refuses free-serving and overpriced nodes                                                                         | `models.ts`    |
-| Turns an SDK error into one line for the user                                                                                           | `errors.ts`    |
+| What it does                                                                                                                    | Where          |
+| ------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| Opens the Connect window; builds the `Client` with the grant token, a ticket journal and a cap on what one ticket may set aside | `client.ts`    |
+| Lets one tab at a time use a grant                                                                                              | `client.ts`    |
+| Reads what is left to spend, and tells a grant switched off from one that can't be read                                         | `balance.ts`   |
+| Sends one paid turn with an output limit, and reads a stopped turn to its end so that it settles                                | `turn.ts`      |
+| Runs the tool loop, with a bound on rounds and on calls per round                                                               | `tool-loop.ts` |
+| Makes each turn wait for a free ticket slot                                                                                     | `slots.ts`     |
+| Picks the models, and refuses overpriced nodes                                                                                  | `models.ts`    |
+| Turns an SDK error into one line for the user                                                                                   | `errors.ts`    |
 
 ## Write your app's half
 
@@ -96,7 +102,7 @@ stopping. `session-context.tsx` binds it to React and adds the two page
 events in rule 4.
 
 In a React app, the components beside them carry over too: the connect form,
-the account chip, the conversation and the approval card. Copy them, change
+the balance chip, the conversation and the approval card. Copy them, change
 the wording, and style their class names yourself (`src/styles.css` does it
 here). In another framework, keep `session.ts` and write the binding and the
 components yourself.
@@ -111,12 +117,12 @@ Each of these costs the user money or safety when it is missed.
 2. **HTTPS, and no `Cross-Origin-Opener-Policy` header** on the page that
    opens the window. That header cuts the window off from the page, and its
    reply has nowhere to go.
-3. **The seed is the account's whole key.** Never send it to a server, log it
-   or put it in a URL. This app keeps it in `localStorage`, which every script
-   on the page can read. If the developer's app loads third-party scripts, ask
-   where to keep it.
+3. **The grant token is a secret.** Whoever has it can spend what is left in the
+   grant. Never send it to a server, log it or put it in a URL. This app keeps
+   it in `localStorage`, which every script on the page can read. If the
+   developer's app loads third-party scripts, ask where to keep it.
 4. **Don't abort a paid request to stop an answer.** An answer cut off before
-   its receipt is read keeps one of the account's few ticket slots until its
+   its receipt is read keeps one of the grant's few ticket slots until its
    ticket expires. Stop ends the answer on screen and lets the turn finish
    (`stop` in `chat.ts`, and `turn.ts`). Ask before the page unloads while an
    answer is being paid for, and close the client on `pagehide`
@@ -129,13 +135,15 @@ Each of these costs the user money or safety when it is missed.
    answers without images, and make only `http` and `https` links clickable.
 7. **Give the model only the tools this app needs.** A tool it does not have
    is one that text it reads cannot talk it into using.
-8. **Show the money.** Show what each answer cost and what the account holds.
-   When a request fails for lack of funds, offer to add money: open the
-   Connect window again with the balance to bring the account up to.
+8. **Show the money.** Show what each answer cost and what is left. When a
+   request fails with code `grant_balance_too_low`, offer to add money: open the
+   Connect window again with the balance to bring the grant up to. The same token
+   comes back. Go by the code, not by kind `funds`, which also covers a grant
+   that was switched off and an operator the user didn't pick (`errors.ts`).
 
 ## Build in this order
 
-1. Connect, save the account, start the client, show the balance. Have the
+1. Connect, save the token, start the client, show the balance. Have the
    developer run the first two checks under "Hand over" before you go on.
 2. One question and one paid answer, with its cost. An app that needs no
    tools is finished here.
@@ -150,7 +158,8 @@ Run the copied tests and your own. Then give the developer this list to run
 on the HTTPS address, leaving out what the app does not have:
 
 - **Connect.** The button opens the ZeroSignal window, which shows the app's
-  name and address. After Approve, the app shows the account's balance.
+  name and address and asks which operators it may pay. After Approve, the app
+  shows its balance.
 - **Reload.** The app is still connected, and no window opens.
 - **Ask a question.** The answer streams in with its cost, and the balance
   falls by about that much.
@@ -160,7 +169,11 @@ on the HTTPS address, leaving out what the app does not have:
 - **Press Stop part-way through an answer, then ask again at once.** Both
   work, and the stopped answer still gets a cost.
 - **Try to reload part-way through an answer.** The browser asks first.
-- **Open the app in a second tab.** It says the account is in use in another
+- **Add money.** Connect again with a higher balance. The conversation carries
+  on, and the balance rises.
+- **Change the operators** in ZeroSignal, under Settings → App accounts, then
+  reload. The app offers only the models the new ones serve.
+- **Open the app in a second tab.** It says the assistant is open in another
   tab, and sends nothing.
-- **Switch the app off** in ZeroSignal, under Settings → App accounts. The
-  app says the account is closed and offers to connect again.
+- **Switch the app off** in ZeroSignal, under Settings → App accounts, then
+  reload. The app says it is switched off and offers to connect again.

@@ -2,8 +2,8 @@
 
 **Spending** is a small personal-spending app with an AI assistant built in.
 The assistant reads the app's data through tools, changes it only when the
-user approves, and pays for each answer from an account the user funded for
-this app through [ZeroSignal Connect](https://docs.zerosignal.ai/building-apps/connect).
+user approves, and pays for each answer from money the user set aside for this
+app through [ZeroSignal Connect](https://docs.zerosignal.ai/building-apps/connect).
 It is a static page: no server, no API key, no sign-up of its own.
 
 Try it: <https://zs-assistant-demo.vercel.app>
@@ -27,7 +27,7 @@ and what to test by hand.
 | Fencing other people's text            | `src/assistant/untrusted.ts`                                  |
 | One paid answer                        | `src/zs/turn.ts`                                              |
 | The tool loop                          | `src/zs/tool-loop.ts`                                         |
-| Pacing to the account's ticket slots   | `src/zs/slots.ts`                                             |
+| Pacing to the grant's ticket slots     | `src/zs/slots.ts`                                             |
 | Web search and citations               | `web` in `src/zs/turn.ts`, `src/zs/citations.ts`              |
 | Which models, and which nodes          | `src/zs/models.ts`                                            |
 | Connect, the client and a spend cap    | `src/zs/client.ts`                                            |
@@ -63,15 +63,16 @@ pnpm dev        # http://localhost:5176
 
 The page and its sample data work from `localhost`. Connecting does not:
 ZeroSignal refuses a local origin on mainnet, because every app run on that
-port would share one funded account. To test a real connect, serve the app
-over HTTPS: deploy it, or open a tunnel to your machine.
+port would share the same money. To test a real connect, serve the app over
+HTTPS: deploy it, or open a tunnel to your machine.
 
-**The account belongs to the origin.** Each origin gets its own account, so a
-new preview URL for every deployment means a new account to fund every time.
-Test on one stable address.
+**The grant belongs to the origin.** The money a user sets aside for an app is
+a spending grant, and each origin gets its own. A new preview URL for every
+deployment means a new grant to fund every time, so test on one stable
+address.
 
-**The money is real.** On mainnet the account holds USDC. A typical answer
-costs a fraction of a cent; the app starts the account at $0.50.
+**The money is real.** On mainnet the grant holds USDC. A typical answer costs
+a fraction of a cent; the app suggests $0.50.
 
 Settings, all optional (`.env.example`):
 
@@ -87,11 +88,17 @@ longest answer it could be. The app asks for a small output limit (2,000
 tokens, 8,000 for a model that reasons), caps what one ticket may set aside
 at $0.25, and refuses a node priced well above the model's cheapest.
 
-**An app account has a few ticket slots** (`CONNECT_TICKET_SLOTS` in the SDK). A turn holds one from the moment it
-pays until its payment settles, a few seconds after the answer ends. An answer
-with lookups is several turns in quick succession, so before each turn
-`slots.ts` reads how many tickets the account has open on chain, and how many
-its pool backs, and waits for a free one.
+**The user picks the operators.** They choose in the ZeroSignal window which
+operators the app may pay, and can change them later. The SDK lists only the
+models those operators serve, and pays no one else. So the model list can
+change between visits, and can be empty: the app then says so, and where to
+pick others.
+
+**A grant has a few ticket slots** (`CONNECT_TICKET_SLOTS` in the SDK). A turn
+holds one from the moment it pays until its payment settles, a few seconds
+after the answer ends. An answer with lookups is several turns in quick
+succession, so before each turn `slots.ts` reads from chain how many tickets
+the app has open, and how many it may have, and waits for a free one.
 
 **A cut-off answer costs a slot, so don't cut one off.** When a paid answer
 ends before the app has checked its receipt (its stream was aborted, or the
@@ -101,11 +108,12 @@ where an operator chose so).
 So Stop ends the answer on screen but lets the turn already paid for finish
 in the background, which costs the rest of one turn. The page asks before it
 closes while an answer is being paid for. When every slot is held, the app
-says so and until about when.
+says so and until about when. A ticket whose node went away for good never
+frees itself: the user ends it in ZeroSignal, under Settings → App accounts.
 
-**One tab at a time.** Two clients on one account would share those slots and
-one ticket journal. The app holds a Web Lock per account and tells a second
-tab the assistant is open elsewhere.
+**One tab at a time.** Two clients on one grant would share those slots and
+one ticket journal. The app holds a Web Lock per grant and tells a second tab
+the assistant is open elsewhere.
 
 **Other people's text is data.** Merchant names and memos come from card
 statements, so they reach the model inside `<<<` `>>>` and the instructions
@@ -127,10 +135,8 @@ route.
 wait for the user, then apply only the rows that still match what the card
 showed.
 
-**Paid nodes only.** The network gives each payer a small daily allowance of
-free answers, and running out ends a turn even when a paid node could have
-taken it. An app that pays its own way keeps off free-serving nodes
-(`admitsNode`).
+**Paid models only.** A grant can't pay for a free answer, so the SDK leaves
+free models out of the list.
 
 ## Checks
 

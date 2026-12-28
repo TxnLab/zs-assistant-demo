@@ -1,54 +1,48 @@
 /**
- * Pacing paid turns to the account's ticket slots.
+ * Pacing paid turns to the grant's ticket slots.
  *
- * Every paid turn holds one slot of the account's prepaid pool from the
- * moment its payment opens until its ticket is closed on chain. A Connect
- * account has a few (`CONNECT_TICKET_SLOTS`, as `concurrentSlots` in
- * `CONNECT_CLIENT_CONFIG`).
+ * Every paid turn holds one slot of the grant from the moment its payment
+ * opens until its ticket is closed on chain. A Connect grant has a few
+ * (`CONNECT_TICKET_SLOTS`): its key may have that many tickets open, and its
+ * deposit backs that many.
  *
  * A turn whose receipt the page verified closes its ticket a few seconds
  * after the answer ends, when the page's settle lands. A paid turn that ended
  * without a verified receipt has nothing to settle with: Stop pressed before
  * the receipt was read, a reload, a stream that broke. The node still
- * finishes and posts its claim alone. The SDK's sweep echoes a
- * lone claim only when it is $0, since the page has no receipt to check a
- * larger one against, so a lone claim for anything more holds its slot until
- * the ticket's deadline, when it lapses to the node (by the node, or by the
- * sweep `DEFAULT_LAPSE_FALLBACK_MS` later). The node sets the ticket's life
- * (five minutes by default, longer where an operator chose so). So one cut-off
- * answer costs the account a slot until then, and enough of them stop it
- * answering. That is why Stop lets a paid stream finish
- * in the background (`turn.ts`): what it costs is bounded by the turn's output
- * limit; what it saves is the slot.
+ * finishes and posts its claim alone, and the ticket holds its slot until its
+ * deadline, when the node lapses it. The node sets the ticket's life (five
+ * minutes by default, longer where an operator chose so). So one cut-off
+ * answer costs the grant a slot until then, and enough of them stop it
+ * answering. That is why Stop lets a paid stream finish in the background
+ * (`turn.ts`): what it costs is bounded by the turn's output limit; what it
+ * saves is the slot.
+ *
+ * A node that went away for good claims and lapses nothing. The app's key
+ * holds no coin to send that refund with, so the ticket keeps its slot until
+ * the user ends it: ZeroSignal does so when the app connects again, and offers
+ * it under Settings → App accounts.
  *
  * The SDK does not queue for a free slot: a turn opened while every slot is
- * held fails with `mbr_pool_exhausted`. So every turn takes a slot here first,
- * which does two things:
+ * held fails with `grant_key_too_many_tickets`. So every turn takes a slot here
+ * first, which does three things:
  *
  * - It counts this page's own turns, from passing the gate until their
  *   payment is sent, so the rounds of an answer that looks things up queue
  *   behind each other, and only those when the chain can't be read.
- * - It asks the chain how many tickets the account has open. A held slot
+ * - It asks the chain how many tickets the app's key has open. A held slot
  *   outlives the page that held it: after a reload nothing in memory knows of
  *   the tickets the last page left open, but the escrow counts them. When
- *   they fill the pool, the turn waits for a settling ticket to land, and
+ *   they fill the grant, the turn waits for a settling ticket to land, and
  *   fails with SlotsHeldError, before anything is sent, if none does.
- * - It asks the chain how many tickets the pool backs. The pool holds what
- *   its last approval or top-up paid for, which can be fewer slots than the
- *   Client's `concurrentSlots`, and the node refuses a ticket past what the
- *   pool backs. So the gate gives out what the pool backs, up to
- *   `concurrentSlots`.
+ * - It asks the chain how many the grant lets it open. A node refuses a ticket
+ *   past that, whatever this page was built to expect.
  *
- * One gate per Client, because the slots belong to the account the Client
- * pays from.
+ * One gate per Client, because the slots belong to the grant the Client pays
+ * from.
  */
-import {
-  type Client,
-  type TicketRecord,
-  chainAlgod,
-  isZsError,
-  simulateEscrowReads,
-} from '@txnlab/zerosignal'
+import { type Client, type TicketRecord, isZsError } from '@txnlab/zerosignal'
+import { CONNECT_TICKET_SLOTS } from '@txnlab/zerosignal/connect'
 
 /**
  * How long a turn waits for a slot held on chain to free before giving up,
@@ -56,7 +50,7 @@ import {
  * has not returned. A settling ticket frees within a round or two (about 3 s
  * each on Algorand); this bounds the rest, so nothing can hang the chat.
  * Freeing a slot here too soon is safe: the chain is read before every turn,
- * and a pool-full refusal moves no money.
+ * and a refusal for want of a slot moves no money.
  */
 export const SETTLE_WAIT_MS = 30_000
 
@@ -71,35 +65,35 @@ export const POLL_MS = 2_000
 export const OPEN_LANDS_MS = 10_000
 
 /**
- * How long each of a chain read's two requests may take before the read
- * counts as failed, so a read can take twice this.
- */
-const READ_TIMEOUT_MS = 5_000
-
-/**
  * How long past its expiry a held ticket is expected to free: the node lapses
  * its own claim at the deadline, the expiry plus the escrow's settlement grace
- * (100 s unless the escrow was deployed with another). The sweep's
- * DEFAULT_LAPSE_FALLBACK_MS is only for a node that doesn't.
+ * (100 s unless the escrow was deployed with another).
  */
 export const LAPSE_ALLOWANCE_MS = 2 * 60_000
 
 /**
  * How many times a turn that still found every slot held is sent again: the
- * chain read can be a round behind the pool. Each retry waits the error's
+ * chain read can be a round behind the grant. Each retry waits the error's
  * `retryAfter` (2 s), so three cover a slow round.
  */
-export const POOL_RETRIES = 3
-const POOL_RETRY_WAIT_MS = 2_000
+export const SLOTS_FULL_RETRIES = 3
+const SLOTS_FULL_WAIT_MS = 2_000
 
-/** Every slot of the account's pool was held when this turn tried to open. */
-export function isPoolFull(err: unknown): boolean {
-  return isZsError(err) && err.code === 'mbr_pool_exhausted'
+/**
+ * Every slot was held when this turn tried to open: the key had as many
+ * tickets open as it may, or the grant's deposit backed no more.
+ */
+export function isSlotsFull(err: unknown): boolean {
+  return (
+    isZsError(err) &&
+    (err.code === 'grant_key_too_many_tickets' ||
+      err.code === 'grant_deposit_too_low')
+  )
 }
 
-/** How long to wait before sending a pool-full turn again. */
-export function poolRetryWait(err: unknown): number {
-  return (isZsError(err) && err.retryAfter) || POOL_RETRY_WAIT_MS
+/** How long to wait before sending a turn that found every slot held again. */
+export function slotsFullWait(err: unknown): number {
+  return (isZsError(err) && err.retryAfter) || SLOTS_FULL_WAIT_MS
 }
 
 /**
@@ -152,18 +146,18 @@ export function untilAborted<T>(
   })
 }
 
-/** The account's pool as the chain counts it. */
-export interface PoolCount {
-  /** Tickets the account has open on chain now. */
+/** The grant's tickets as the chain counts them. */
+export interface SlotCount {
+  /** Tickets the app's key has open on chain now. */
   open: number
-  /** Tickets the pool's deposit backs, the open ones among them. */
-  backed: number
+  /** Tickets it may have open, those among them. */
+  allowed: number
 }
 
 /** What the gate reads. */
 export interface SlotsChain {
-  /** The account's pool on chain now. Rejects when unreadable. */
-  readPool(signal?: AbortSignal): Promise<PoolCount>
+  /** The grant's tickets on chain now. Rejects when unreadable. */
+  readCount(signal?: AbortSignal): Promise<SlotCount>
   /**
    * When the first held ticket is expected to free, or null. `live` names
    * the tickets of this page's own turns, which free when they settle.
@@ -189,56 +183,29 @@ export function heldUntil(
   return times.length > 0 ? Math.min(...times) : null
 }
 
-/**
- * The chain as the Client's own config reaches it: simulated calls of the
- * escrow's `payerDeposit`, which answers the pool's balance and its open
- * tickets, and `mbrForTicket`, what one ticket locks of that balance, in one
- * read (two requests: the params, and the simulate). The journal is the one
- * the Client sweeps.
- */
-export function clientChain(client: Pick<Client, 'config'>): SlotsChain {
+/** What the gate needs of a Client. */
+type PayingClient = Pick<Client, 'config' | 'grant'>
+
+/** The chain as the Client reads its own grant. The journal is the one it sweeps. */
+export function clientChain(client: PayingClient): SlotsChain {
   const cfg = client.config
-  const payer = cfg.signer?.address
-  let algod: ReturnType<typeof chainAlgod> | undefined
   return {
-    async readPool(signal) {
-      if (!payer) throw new Error('The Client has no Algorand signer')
-      algod ??= chainAlgod(cfg)
-      const { values } = await simulateEscrowReads(
-        algod,
-        cfg.network.escrowAppId,
-        [
-          { method: 'payerDeposit', args: [payer], accounts: [payer] },
-          { method: 'mbrForTicket' },
-        ],
-        { signal, timeoutMs: READ_TIMEOUT_MS },
+    async readCount(signal) {
+      const reading = await client.grant(signal)
+      if (!reading) throw new Error('The Client pays from no grant')
+      const { grant, key } = reading
+      // Switched off. No ticket can open, which the turn's own error says.
+      if (!grant || !key) return { open: 0, allowed: 0 }
+      const open = Number(key.openTickets)
+      const allowed = Math.min(
+        Number(key.maxOpenTickets),
+        open + Number(grant.freeSlots),
       )
-      // (uint64 µALGO on deposit, uint64 live ticket boxes), then the uint64
-      // µALGO one ticket box locks. An answer of any other shape is a failed
-      // read, never a count, and so is a box that costs nothing, which would
-      // back tickets without end.
-      const [deposit, ticketMbr] = values
-      if (
-        !Array.isArray(deposit) ||
-        deposit.length !== 2 ||
-        typeof deposit[0] !== 'bigint' ||
-        typeof deposit[1] !== 'bigint'
-      ) {
-        throw new Error('payerDeposit did not answer (uint64,uint64)')
-      }
-      if (typeof ticketMbr !== 'bigint' || ticketMbr <= 0n) {
-        throw new Error('mbrForTicket did not answer a uint64 above 0')
-      }
-      // The deposit still holds what the open tickets lock, so it backs them
-      // as well as the ones still to open (the SDK's planMbrDeposit counts
-      // the pool's slots the same way).
-      return {
-        open: Number(deposit[1]),
-        backed: Number(deposit[0] / ticketMbr),
-      }
+      return { open, allowed }
     },
     async freeAt(live) {
       const journal = cfg.stores.journal
+      const payer = cfg.signer?.address
       if (!journal || !payer) return null
       const rows = await journal.list(payer, cfg.network)
       return heldUntil(rows, Date.now(), live)
@@ -249,8 +216,8 @@ export function clientChain(client: Pick<Client, 'config'>): SlotsChain {
 /** What `readSlots` answers. */
 export interface SlotsReading {
   /**
-   * The account's slots: as many as its pool backs, up to the Client's
-   * `concurrentSlots`, or all of those when the pool backs none.
+   * The app's slots: as many tickets as the grant lets it open, up to
+   * CONNECT_TICKET_SLOTS, or all of those when it lets it open none.
    */
   size: number
   /** Tickets open on chain now. */
@@ -264,12 +231,12 @@ export interface SlotsReading {
 }
 
 /**
- * The account's slots as the chain counts them, and when a held one frees.
- * The same read the gate makes before each turn. Rejects only when the chain
- * can't be read.
+ * The app's slots as the chain counts them, and when a held one frees. The
+ * same read the gate makes before each turn. Rejects only when the chain can't
+ * be read.
  */
 export async function readSlots(
-  client: Pick<Client, 'config'>,
+  client: PayingClient,
   signal?: AbortSignal,
 ): Promise<SlotsReading> {
   return slotsFor(client).read(signal)
@@ -320,54 +287,58 @@ export class TicketSlots {
 
   /** The chain's count, and the journal's time when it is full. */
   async read(signal?: AbortSignal): Promise<SlotsReading> {
-    const pool = await this.#chain.readPool(signal)
-    const size = this.#sizeOf(pool)
+    const count = await this.#chain.readCount(signal)
+    const size = this.#sizeOf(count)
     return {
       size,
-      open: pool.open,
-      freeAt: pool.open >= size ? await this.#freeAt() : null,
+      open: count.open,
+      freeAt: count.open >= size ? await this.#freeAt() : null,
     }
   }
 
   /**
    * Waits until the chain has room for one more ticket, then holds a slot.
    * `onWait` is called once if it has to wait. Rejects with the signal's
-   * reason, or with SlotsHeldError when earlier tickets alone keep the pool
-   * full for SETTLE_WAIT_MS.
+   * reason, or with SlotsHeldError when earlier tickets alone hold every slot
+   * for SETTLE_WAIT_MS.
    */
   async take(signal?: AbortSignal, onWait?: () => void): Promise<Slot> {
     const giveUpAt = Date.now() + this.#waitMs
     let waited = false
     for (;;) {
       signal?.throwIfAborted()
-      let pool: PoolCount | null
+      let count: SlotCount | null
       try {
-        pool = await this.#chain.readPool(signal)
+        count = await this.#chain.readCount(signal)
       } catch (err) {
         signal?.throwIfAborted()
-        // A read that fails must not stop the answer: the pool itself is the
-        // authority, and a turn it refuses as full costs nothing and is sent
-        // again (`ask`). Only this page's own turns are counted then, against
-        // the Client's slots: a failed read never shrinks the gate.
-        console.warn('Could not read the account’s open tickets:', err)
-        pool = null
+        // A read that fails must not stop the answer: the grant itself is the
+        // authority, and a turn refused for want of a slot costs nothing and
+        // is sent again (`ask`). Only this page's own turns are counted then,
+        // against all the slots: a failed read never shrinks the gate.
+        console.warn('Could not read the grant’s open tickets:', err)
+        count = null
       }
-      const size = this.#sizeOf(pool)
+      const size = this.#sizeOf(count)
       // From the check to the hold nothing is awaited, so two turns waiting
       // at once can't both take the last slot: the second to look counts the
       // first.
       const mine = this.#live()
       const room =
-        pool === null
+        count === null
           ? mine.length < size
-          : pool.open + this.#notYetCounted(mine) < size
+          : count.open + this.#notYetCounted(mine) < size
       if (room) return this.#slotOf(this.#hold())
-      // Give up only when earlier tickets fill the pool by themselves. A paid
+      // Give up only when earlier tickets hold every slot by themselves. A paid
       // turn of this page's frees its slot when it settles, and one still
       // being read (a stopped one included) settles when its stream ends,
       // however long that is.
       const paid = mine.filter((h) => h.paidAt !== null).length
-      if (pool !== null && pool.open - paid >= size && Date.now() >= giveUpAt) {
+      if (
+        count !== null &&
+        count.open - paid >= size &&
+        Date.now() >= giveUpAt
+      ) {
         throw new SlotsHeldError(await this.#freeAt())
       }
       if (!waited) onWait?.()
@@ -385,14 +356,14 @@ export class TicketSlots {
   }
 
   /**
-   * The slots to give out: as many as the pool backs, up to the Client's.
-   * Unread, the Client's. So is a pool that backs none: the SDK says why a
-   * turn can't open on it, where zero slots here would wait out
-   * SETTLE_WAIT_MS and blame tickets that aren't there.
+   * The slots to give out: as many as the grant allows, up to this gate's.
+   * Unread, all of them. So is a grant that allows none, mostly one switched
+   * off: the turn's own refusal then says why at once, where zero slots here
+   * would wait out SETTLE_WAIT_MS first.
    */
-  #sizeOf(pool: PoolCount | null): number {
-    return pool !== null && pool.backed >= 1
-      ? Math.min(this.#size, pool.backed)
+  #sizeOf(count: SlotCount | null): number {
+    return count !== null && count.allowed >= 1
+      ? Math.min(this.#size, count.allowed)
       : this.#size
   }
 
@@ -407,7 +378,7 @@ export class TicketSlots {
    * This page's turns through the gate that the chain's count may not
    * include yet: one that hasn't paid will open a ticket, and one that paid
    * in the last OPEN_LANDS_MS may not have landed. Missing an unlanded one
-   * would send a turn the pool refuses; counting a landed one twice makes the
+   * would send a turn the grant refuses; counting a landed one twice makes the
    * next turn wait, up to OPEN_LANDS_MS after it paid (a question asked just
    * after a Stop, while the stopped turn is read on).
    */
@@ -465,19 +436,17 @@ export class TicketSlots {
 const gates = new WeakMap<object, TicketSlots>()
 
 /**
- * The one gate for `client`'s account, capped by its `concurrentSlots`,
- * reading `chain` (the Client's own, unless a test brings one) once made.
+ * The one gate for `client`'s grant. A test brings the `chain` it reads, and
+ * the `size`, the first time.
  */
 export function slotsFor(
-  client: Pick<Client, 'config'>,
+  client: PayingClient,
   chain?: SlotsChain,
+  size = CONNECT_TICKET_SLOTS,
 ): TicketSlots {
   let gate = gates.get(client)
   if (!gate) {
-    gate = new TicketSlots(
-      client.config.concurrentSlots,
-      chain ?? clientChain(client),
-    )
+    gate = new TicketSlots(size, chain ?? clientChain(client))
     gates.set(client, gate)
   }
   return gate

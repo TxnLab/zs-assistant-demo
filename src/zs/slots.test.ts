@@ -1,4 +1,5 @@
 import { type TicketJournal, ZsError } from '@txnlab/zerosignal'
+import { CONNECT_TICKET_SLOTS } from '@txnlab/zerosignal/connect'
 
 import {
   LAPSE_ALLOWANCE_MS,
@@ -11,21 +12,12 @@ import {
   clientChain,
   delay,
   heldUntil,
-  isPoolFull,
-  poolRetryWait,
+  isSlotsFull,
   readSlots,
   slotsFor,
+  slotsFullWait,
 } from './slots'
 import { deferred, emptyChain } from './testing'
-
-const sdk = vi.hoisted(() => ({
-  simulateEscrowReads: vi.fn(),
-  chainAlgod: vi.fn(() => ({ algod: true })),
-}))
-vi.mock('@txnlab/zerosignal', async (original) => ({
-  ...(await original<typeof import('@txnlab/zerosignal')>()),
-  ...sdk,
-}))
 
 /** Whether `p` has settled, after pending microtasks run. */
 async function isDone(p: Promise<unknown>): Promise<boolean> {
@@ -39,18 +31,18 @@ async function isDone(p: Promise<unknown>): Promise<boolean> {
 }
 
 /**
- * A chain whose count is `open()` each time it is read, and whose pool backs
- * `backed` tickets.
+ * A chain whose count is `open()` each time it is read, and whose grant allows
+ * `allowed` tickets.
  */
 function chainOf(
   open: () => number,
   freeAt: number | null = null,
-  backed = 1_000,
+  allowed = 1_000,
 ) {
   const chain = {
-    readPool: vi.fn<SlotsChain['readPool']>(async () => ({
+    readCount: vi.fn<SlotsChain['readCount']>(async () => ({
       open: open(),
-      backed,
+      allowed,
     })),
     freeAt: vi.fn<SlotsChain['freeAt']>(async () => freeAt),
   }
@@ -136,11 +128,11 @@ describe('TicketSlots: the chain', () => {
     const onWait = vi.fn()
     const slot = new TicketSlots(2, chain).take(undefined, onWait)
     expect(await isDone(slot)).toBe(true)
-    expect(chain.readPool).toHaveBeenCalledTimes(1)
+    expect(chain.readCount).toHaveBeenCalledTimes(1)
     expect(onWait).not.toHaveBeenCalled()
   })
 
-  it('waits, reading every POLL_MS, while held tickets fill the pool, and goes once one lands', async () => {
+  it('waits, reading every POLL_MS, while held tickets fill the grant, and goes once one lands', async () => {
     vi.useFakeTimers()
     const counts = [2, 2, 1]
     const chain = chainOf(() => counts.shift() ?? 1)
@@ -152,11 +144,11 @@ describe('TicketSlots: the chain', () => {
     expect(await isDone(slot)).toBe(false)
     await vi.advanceTimersByTimeAsync(POLL_MS)
     expect(await isDone(slot)).toBe(true)
-    expect(chain.readPool).toHaveBeenCalledTimes(3)
+    expect(chain.readCount).toHaveBeenCalledTimes(3)
     expect(onWait).toHaveBeenCalledTimes(1)
   })
 
-  it('fails with SlotsHeldError, the journal’s time in it, once the pool stays full for SETTLE_WAIT_MS', async () => {
+  it('fails with SlotsHeldError, the journal’s time in it, once the grant stays full for SETTLE_WAIT_MS', async () => {
     vi.useFakeTimers()
     const freeAt = Date.now() + 50 * 60_000
     const slots = new TicketSlots(
@@ -240,7 +232,7 @@ describe('TicketSlots: the chain', () => {
   it('rejects with the Stop that lands during a read that then fails, holding nothing', async () => {
     const stop = new AbortController()
     const chain = chainOf(() => 0)
-    chain.readPool.mockImplementation(async () => {
+    chain.readCount.mockImplementation(async () => {
       stop.abort(new Error('stopped'))
       throw new Error('aborted read')
     })
@@ -270,7 +262,7 @@ describe('TicketSlots: the chain', () => {
   describe('when the chain can’t be read', () => {
     const failing = () => {
       const chain = chainOf(() => 0)
-      chain.readPool.mockRejectedValue(new Error('algod down'))
+      chain.readCount.mockRejectedValue(new Error('algod down'))
       return chain
     }
 
@@ -279,7 +271,7 @@ describe('TicketSlots: the chain', () => {
       expect(console.warn).toHaveBeenCalled()
     })
 
-    it('still caps this page’s turns at the account’s slots', async () => {
+    it('still caps this page’s turns at the gate’s slots', async () => {
       vi.useFakeTimers()
       const slots = new TicketSlots(2, failing())
       const first = await slots.take()
@@ -340,8 +332,8 @@ describe('TicketSlots: the chain', () => {
   })
 })
 
-describe('TicketSlots: what the pool backs', () => {
-  it('gives out only the slots the pool backs when it backs fewer than the Client has', async () => {
+describe('TicketSlots: what the grant allows', () => {
+  it('gives out only what the grant allows, when that is less than the gate has', async () => {
     const slots = new TicketSlots(
       4,
       chainOf(() => 0, null, 2),
@@ -352,7 +344,7 @@ describe('TicketSlots: what the pool backs', () => {
     expect(slots.held).toBe(2)
   })
 
-  it('fails with SlotsHeldError once earlier tickets alone fill the slots the pool backs', async () => {
+  it('fails with SlotsHeldError once earlier tickets alone are as many as the grant allows', async () => {
     vi.useFakeTimers()
     const freeAt = Date.now() + 50 * 60_000
     const slots = new TicketSlots(
@@ -370,7 +362,7 @@ describe('TicketSlots: what the pool backs', () => {
     expect(slots.held).toBe(0)
   })
 
-  it('caps the slots at the Client’s when the pool backs more', async () => {
+  it('caps the slots at the gate’s when the grant allows more', async () => {
     const slots = new TicketSlots(
       2,
       chainOf(() => 0, null, 5),
@@ -380,18 +372,18 @@ describe('TicketSlots: what the pool backs', () => {
     expect(await isDone(slots.take())).toBe(false)
   })
 
-  it('counts the Client’s slots when the read fails, however few the last read backed', async () => {
+  it('gives out all the gate’s slots when the read fails, however few the last read allowed', async () => {
     const chain = chainOf(() => 0, null, 1)
     const slots = new TicketSlots(3, chain)
     expect(await isDone(slots.take())).toBe(true)
-    chain.readPool.mockRejectedValue(new Error('algod down'))
+    chain.readCount.mockRejectedValue(new Error('algod down'))
     expect(await isDone(slots.take())).toBe(true)
     expect(await isDone(slots.take())).toBe(true)
     expect(await isDone(slots.take())).toBe(false)
     expect(slots.held).toBe(3)
   })
 
-  it('counts the Client’s slots, and never gives up, when the pool backs none', async () => {
+  it('gives out all the gate’s slots, and never gives up, when the grant allows none', async () => {
     vi.useFakeTimers()
     const slots = new TicketSlots(
       2,
@@ -452,83 +444,49 @@ describe('clientChain', () => {
         stores: { journal },
       },
     }) as unknown as Parameters<typeof clientChain>[0]
+  const reading = (reading: unknown) => {
+    const grant = vi.fn(async () => reading)
+    const client = { ...clientWith(), grant } as unknown as Parameters<
+      typeof clientChain
+    >[0]
+    return { chain: clientChain(client), grant }
+  }
 
-  it('reads the pool from the escrow’s payerDeposit and mbrForTicket, for the payer, in one simulate', async () => {
-    sdk.simulateEscrowReads.mockResolvedValueOnce({
-      values: [[700_000n, 2n], 200_000n],
-      round: 1n,
+  it('reads the Client’s own grant, passing the signal on', async () => {
+    const { chain, grant } = reading({
+      grant: { freeSlots: 2n },
+      key: { openTickets: 2n, maxOpenTickets: 4n },
     })
     const signal = new AbortController().signal
-    expect(await clientChain(clientWith()).readPool(signal)).toEqual({
-      open: 2,
-      backed: 3,
-    })
-    expect(sdk.simulateEscrowReads).toHaveBeenCalledTimes(1)
-    expect(sdk.simulateEscrowReads).toHaveBeenCalledWith(
-      { algod: true },
-      3_000n,
-      [
-        { method: 'payerDeposit', args: ['PAYER'], accounts: ['PAYER'] },
-        { method: 'mbrForTicket' },
-      ],
-      expect.objectContaining({ signal }),
-    )
+    expect(await chain.readCount(signal)).toEqual({ open: 2, allowed: 4 })
+    expect(grant).toHaveBeenCalledExactlyOnceWith(signal)
   })
 
   it.each([
-    ['nothing on deposit', 0n, 0],
-    ['part of one ticket', 199_999n, 0],
-    ['one ticket exactly', 200_000n, 1],
-    ['the tickets it has open as well', 400_000n, 2],
-    ['two and a part', 599_999n, 2],
-  ])(
-    'counts whole tickets the deposit backs: %s',
-    async (_what, deposit, backed) => {
-      sdk.simulateEscrowReads.mockResolvedValueOnce({
-        values: [[deposit, 2n], 200_000n],
-        round: 1n,
-      })
-      expect((await clientChain(clientWith()).readPool()).backed).toBe(backed)
-    },
-  )
+    ['the key’s own limit', 9n, 4n, 4],
+    ['what the deposit still backs, the open ones included', 1n, 4n, 3],
+    ['the open ones alone, once the deposit backs no more', 0n, 4n, 2],
+    ['the deposit, for a key with no limit', 3n, 2n ** 64n - 1n, 5],
+  ])('allows %s', async (_what, freeSlots, maxOpenTickets, allowed) => {
+    const { chain } = reading({
+      grant: { freeSlots },
+      key: { openTickets: 2n, maxOpenTickets },
+    })
+    expect(await chain.readCount()).toEqual({ open: 2, allowed })
+  })
 
   it.each([
-    ['a lone number', [2n]],
-    ['three values', [700_000n, 2n, 1n]],
-    ['a count that is not a uint', [700_000n, '2']],
-    ['a balance that is not a uint', [700_000, 2n]],
-    ['no tuple', 2n],
-  ])(
-    'fails on a payerDeposit of %s, never counting it',
-    async (_what, value) => {
-      sdk.simulateEscrowReads.mockResolvedValueOnce({
-        values: [value, 200_000n],
-        round: 1n,
-      })
-      await expect(clientChain(clientWith()).readPool()).rejects.toThrow(
-        'payerDeposit did not answer',
-      )
-    },
-  )
+    ['the grant is closed', { grant: null, key: null }],
+    ['the key is gone', { grant: { freeSlots: 4n }, key: null }],
+  ])('allows none when %s', async (_what, on) => {
+    expect(await reading(on).chain.readCount()).toEqual({ open: 0, allowed: 0 })
+  })
 
-  it.each([
-    ['no answer', []],
-    ['a number that is not a uint', [200_000]],
-    ['a string', ['200000']],
-    ['a tuple', [[200_000n]]],
-    ['zero', [0n]],
-  ])(
-    'fails on an mbrForTicket of %s, never counting it',
-    async (_what, rest) => {
-      sdk.simulateEscrowReads.mockResolvedValueOnce({
-        values: [[700_000n, 2n], ...rest],
-        round: 1n,
-      })
-      await expect(clientChain(clientWith()).readPool()).rejects.toThrow(
-        'mbrForTicket did not answer',
-      )
-    },
-  )
+  it('fails, never counting, for a Client that pays from no grant', async () => {
+    await expect(reading(undefined).chain.readCount()).rejects.toThrow(
+      'pays from no grant',
+    )
+  })
 
   it('reads freeAt from the Client’s journal, for its payer and network', async () => {
     vi.useFakeTimers({ now: Date.parse('2026-12-10T12:00:00Z') })
@@ -549,10 +507,8 @@ describe('clientChain', () => {
 
 describe('readSlots', () => {
   const clientWith = (size: number, chain: SlotsChain) => {
-    const client = { config: { concurrentSlots: size } } as Parameters<
-      typeof slotsFor
-    >[0]
-    slotsFor(client, chain)
+    const client = {} as Parameters<typeof slotsFor>[0]
+    slotsFor(client, chain, size)
     return client
   }
 
@@ -586,7 +542,7 @@ describe('readSlots', () => {
     })
   })
 
-  it('says the slots the pool backs, when it backs fewer than the Client has, and when they are all held', async () => {
+  it('says what the grant allows, when that is less than the gate has, and when they are all held', async () => {
     expect(
       await readSlots(
         clientWith(
@@ -601,7 +557,7 @@ describe('readSlots', () => {
     })
   })
 
-  it('says the Client’s slots when the pool backs more, or none', async () => {
+  it('says the gate’s slots when the grant allows more, or none', async () => {
     expect(
       await readSlots(
         clientWith(
@@ -622,44 +578,35 @@ describe('readSlots', () => {
 
   it('rejects when the chain can’t be read', async () => {
     const chain = chainOf(() => 0)
-    chain.readPool.mockRejectedValue(new Error('algod down'))
+    chain.readCount.mockRejectedValue(new Error('algod down'))
     await expect(readSlots(clientWith(2, chain))).rejects.toThrow('algod down')
   })
 })
 
 describe('slotsFor', () => {
-  it('is one gate per Client, sized by its concurrentSlots', async () => {
-    const client = { config: { concurrentSlots: 1 } } as Parameters<
-      typeof slotsFor
-    >[0]
+  it('is one gate per Client, with the slots a Connect grant has', async () => {
+    const client = {} as Parameters<typeof slotsFor>[0]
     expect(slotsFor(client, emptyChain())).toBe(slotsFor(client))
-    await slotsFor(client).take()
+    for (let i = 0; i < CONNECT_TICKET_SLOTS; i++) await slotsFor(client).take()
     expect(await isDone(slotsFor(client).take())).toBe(false)
   })
 })
 
-describe('pool-full helpers', () => {
-  const full = (retryAfter?: number) =>
-    new ZsError({
-      kind: 'busy',
-      code: 'mbr_pool_exhausted',
-      message: '',
-      retryAfter,
-    })
+describe('slots-full helpers', () => {
+  const full = (code: string, retryAfter?: number) =>
+    new ZsError({ kind: 'busy', code, message: '', retryAfter })
 
-  it('isPoolFull is only mbr_pool_exhausted', () => {
-    expect(isPoolFull(full())).toBe(true)
-    expect(
-      isPoolFull(
-        new ZsError({ kind: 'busy', code: 'operators_busy', message: '' }),
-      ),
-    ).toBe(false)
-    expect(isPoolFull(new Error('mbr_pool_exhausted'))).toBe(false)
+  it('isSlotsFull is only the grant’s two refusals for want of a slot', () => {
+    expect(isSlotsFull(full('grant_key_too_many_tickets'))).toBe(true)
+    expect(isSlotsFull(full('grant_deposit_too_low'))).toBe(true)
+    expect(isSlotsFull(full('operators_busy'))).toBe(false)
+    expect(isSlotsFull(full('grant_balance_too_low'))).toBe(false)
+    expect(isSlotsFull(new Error('grant_key_too_many_tickets'))).toBe(false)
   })
 
-  it('poolRetryWait takes the error’s retryAfter, else 2 s', () => {
-    expect(poolRetryWait(full(500))).toBe(500)
-    expect(poolRetryWait(full())).toBe(2000)
+  it('slotsFullWait takes the error’s retryAfter, else 2 s', () => {
+    expect(slotsFullWait(full('grant_key_too_many_tickets', 500))).toBe(500)
+    expect(slotsFullWait(full('grant_key_too_many_tickets'))).toBe(2000)
   })
 
   it('delay rejects with the signal’s reason', async () => {

@@ -7,7 +7,7 @@ export function parseAmount(
 ): { ok: true; micro: bigint } | { ok: false; error: string } {
   const t = text.trim().replace(/^\$/, '')
   // Up to $9,999.999999: USDC has six decimals, and more than that is a typo
-  // for an account that pays cents per answer.
+  // for an app that pays cents per answer.
   if (!/^\d{1,4}(\.\d{0,6})?$/.test(t)) {
     return { ok: false, error: 'Enter an amount in dollars, like 0.50.' }
   }
@@ -19,7 +19,7 @@ export function parseAmount(
 
 /** A balance in microUSDC as dollars and cents: 420000n -> "$0.42". */
 export function formatBalance(micro: bigint): string {
-  // Rounded down: a balance shown must never be more than the account holds.
+  // Rounded down: a balance shown must never be more than there is to spend.
   const cents = micro / 10_000n
   const dollars = cents / 100n
   return `$${dollars.toLocaleString('en-US')}.${String(cents % 100n).padStart(2, '0')}`
@@ -56,13 +56,6 @@ const count = new Intl.NumberFormat('en-US')
 
 export function formatTokens(t: { input: number; output: number }): string {
   return `${count.format(t.input)} tokens in, ${count.format(t.output)} out`
-}
-
-/** "ABCD…WXYZ": enough to recognise an address, with the full one in a title. */
-export function shortAddress(address: string): string {
-  return address.length <= 12
-    ? address
-    : `${address.slice(0, 6)}…${address.slice(-4)}`
 }
 
 /** A running answer's status in plain words; none while the text streams. */

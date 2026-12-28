@@ -1,6 +1,6 @@
 /**
  * One paid answer: the conversation goes sealed to a node, which is paid from
- * the app account and streams the answer back.
+ * the app's grant and streams the answer back.
  */
 import {
   type Client,
@@ -18,12 +18,12 @@ import {
 } from './citations'
 import { admitsNode, maxOutputFor } from './models'
 import {
-  POOL_RETRIES,
+  SLOTS_FULL_RETRIES,
   type Slot,
   delay,
-  isPoolFull,
-  poolRetryWait,
+  isSlotsFull,
   slotsFor,
+  slotsFullWait,
 } from './slots'
 import type {
   Activity,
@@ -136,10 +136,10 @@ function answerOf(parts: Partial<Answer>): Answer {
 }
 
 /**
- * One answer from `model`. Each turn first takes one of the account's ticket
+ * One answer from `model`. Each turn first takes one of the grant's ticket
  * slots (`slots.ts`), and a turn that still finds them all held is sent
- * again, up to POOL_RETRIES times. Never throws for a turn that failed: the
- * error comes back with whatever had arrived.
+ * again, up to SLOTS_FULL_RETRIES times. Never throws for a turn that failed:
+ * the error comes back with whatever had arrived.
  */
 export async function ask(client: Client, opts: AskOptions): Promise<Answer> {
   const slots = slotsFor(client)
@@ -164,16 +164,18 @@ export async function ask(client: Client, opts: AskOptions): Promise<Answer> {
     slot.release(answer.settled, readEnd)
     // The one error sent again, and the one paid error that is. The gate
     // read the chain before this turn, but that read can be a round behind
-    // the pool. A pool-full refusal of an open the node submitted comes back
-    // with `paid: true`, since the SDK can't see whether the open landed; the
-    // refusal is the node's word that it did not. The SDK still watches that
-    // ticket and refunds it if it did. The retries are bounded by
-    // POOL_RETRIES, and each ticket by the spend cap. Any other error, paid
-    // or not, ends the answer here: once a turn may have paid, sending it
-    // again could pay twice.
-    if (!isPoolFull(answer.error) || attempt >= POOL_RETRIES) return answer
+    // the grant. When the node had already submitted the open, the refusal
+    // comes back with `paid: true`, since the SDK can't see whether the open
+    // landed; the refusal is the node's word that it did not. The SDK still
+    // watches that ticket. The retries are bounded by SLOTS_FULL_RETRIES, and
+    // each ticket by the spend cap. Any other error, paid or not, ends the
+    // answer here: once a turn may have paid, sending it again could pay
+    // twice.
+    if (!isSlotsFull(answer.error) || attempt >= SLOTS_FULL_RETRIES) {
+      return answer
+    }
     try {
-      await delay(poolRetryWait(answer.error), opts.signal)
+      await delay(slotsFullWait(answer.error), opts.signal)
     } catch {
       return answer
     }
@@ -267,7 +269,7 @@ async function askOnce(
       // paid is cancelled. A paid one is read to its end in the
       // background. Cancelled, it would end without a verified receipt, so
       // the page could not settle it: the node would post its claim alone,
-      // and the ticket would hold one of the account's slots until it
+      // and the ticket would hold one of the grant's slots until it
       // lapses (`slots.ts`). Read to its end, it costs
       // the rest of its answer, bounded by the turn's output limit (usually a
       // fraction of a cent, never more than the ticket set aside), and
@@ -380,11 +382,11 @@ async function askOnce(
   })()
 
   // Paid with no verified receipt: what it cost is the escrow's to settle.
-  // A pool-full refusal comes with `paid: true`, since the SDK can't see
-  // whether the open landed, but the refusal is the node's word that it did
-  // not: nothing was charged (and the SDK refunds the ticket if it did).
+  // A refusal for want of a slot can come with `paid: true`, since the SDK
+  // can't see whether the open landed, but it is the node's word that it did
+  // not: nothing was charged.
   const charge = (): Charge => ({
-    cost: paid && tokens === null && !isPoolFull(error) ? null : cost,
+    cost: paid && tokens === null && !isSlotsFull(error) ? null : cost,
     tokens,
   })
   const settled = read

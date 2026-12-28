@@ -12,6 +12,10 @@ import {
   useSessionState,
 } from './session-context'
 
+const NO_MODEL_TITLE = 'No model is available right now'
+const NO_MODEL =
+  'None of the operators you picked for this app is serving a model this assistant can use (one that works with tools). You can pick others in ZeroSignal → Settings → App accounts. The money you set aside is unaffected.'
+
 /** Everything inside the assistant panel, for whichever state it is in. */
 export function AssistantView() {
   const session = useSession()
@@ -28,7 +32,7 @@ export function AssistantView() {
   }
 
   switch (state.phase) {
-    case 'no-account':
+    case 'not-connected':
       // `init` opens the form; this is the moment before it runs.
       return null
     case 'starting':
@@ -53,12 +57,8 @@ export function AssistantView() {
       )
     case 'no-model':
       return (
-        <Notice title="No model is available right now">
-          <span>
-            No node is serving a model this assistant can use (one that works
-            with tools and is priced). Your account and its money are
-            unaffected.
-          </span>
+        <Notice title={NO_MODEL_TITLE}>
+          <span>{NO_MODEL}</span>
           <button
             type="button"
             className="button"
@@ -78,16 +78,18 @@ function ReadyView() {
   const state = useSessionState()
   const chat = useChatState()
   const approvals = usePendingApprovals()
-  // A closed account can't pay: the form above says so, and nothing here
+  // Switched off, the app can't pay: the form above says so, and nothing here
   // invites a question that would only fail.
-  const closed = state.balance.kind === 'closed'
+  const off = state.balance.kind === 'off'
   // While this tab pays, its own tickets are among those open, so the
   // reading says nothing about earlier answers until it is done.
   const slots = state.paying ? null : state.slots
   // Every slot held: a question could not open, and would only fail.
   const held = slots !== null && slots.open >= slots.size
+  // The user moved the app to operators that serve no model it can use.
+  const noModel = state.models.length === 0
   const send = (q: string) => {
-    if (!held) state.chat?.send(q)
+    if (!held && !noModel) state.chat?.send(q)
   }
 
   return (
@@ -102,11 +104,24 @@ function ReadyView() {
         chat={chat}
         approvals={approvals}
         onAsk={send}
-        starters={!closed}
+        starters={!off && !noModel}
         startersDisabled={held}
       />
-      {!closed && slots && slots.open > 0 && <SlotsNotice slots={slots} />}
-      {!closed && (
+      {!off && slots && slots.open > 0 && <SlotsNotice slots={slots} />}
+      {!off && noModel && (
+        <div className="slots-notice" role="status">
+          <p className="slots-notice-title">{NO_MODEL_TITLE}</p>
+          <p>{NO_MODEL}</p>
+          <button
+            type="button"
+            className="button"
+            onClick={() => void session.refreshGrant()}
+          >
+            Check again
+          </button>
+        </div>
+      )}
+      {!off && !noModel && (
         <Composer
           busy={chat.busy}
           held={held}
@@ -124,19 +139,19 @@ function ReadyView() {
 }
 
 /**
- * Says why questions are refused or slow when tickets of earlier answers
- * still hold the account's slots. Such a ticket is one an answer cut off
+ * Says so when tickets of earlier answers still hold the grant's slots, and
+ * why questions are refused when they hold them all. Such a ticket is one an answer cut off
  * before it was paid for (a reload, say) left open: it closes only when it
- * lapses, a time the node sets.
+ * lapses, a time the node sets, or when the user ends it in ZeroSignal, the
+ * one way left once its node has gone.
  */
 function SlotsNotice({ slots }: { slots: SlotReading }) {
-  const until = (expiry: string) =>
-    slots.freeAt === null ? expiry : `until about ${formatClock(slots.freeAt)}`
   if (slots.open < slots.size) {
     return (
       <p className="slots-line" role="status">
-        An earlier answer was cut off before it could be paid for, so answers
-        will be slower {until('until its ticket expires')}.
+        An earlier answer was cut off before it could be paid for. This usually
+        clears by itself in minutes. If it doesn’t, free it in ZeroSignal →
+        Settings → App accounts.
       </p>
     )
   }
@@ -150,9 +165,11 @@ function SlotsNotice({ slots }: { slots: SlotReading }) {
     <div className="slots-notice" role="status">
       <p className="slots-notice-title">Questions are paused for now</p>
       <p>
-        Earlier answers were cut off before they could be paid for. This app’s
-        account can hold {slots.size} at a time, and {held}{' '}
-        {until('until their tickets expire')}. This clears by itself.
+        Earlier answers were cut off before they could be paid for. This app can
+        have {slots.size} open at a time, and {held}
+        {slots.freeAt === null
+          ? '. This usually clears by itself in minutes. If it doesn’t, free them in ZeroSignal → Settings → App accounts.'
+          : ` until about ${formatClock(slots.freeAt)}. This clears by itself.`}
       </p>
     </div>
   )

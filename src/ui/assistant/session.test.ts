@@ -2,8 +2,8 @@ import type { Client } from '@txnlab/zerosignal'
 
 import type { Chat, ChatState, ChatTurn } from '../../assistant'
 import { createStore } from '../../data'
-import { AccountInUseError, errorLine } from '../../zs'
-import type { AppAccount, AssistantModel, ConnectResult } from '../../zs'
+import { GrantInUseError, errorLine } from '../../zs'
+import type { AppGrant, AssistantModel, ConnectResult } from '../../zs'
 import {
   BALANCE_REREAD_MS,
   IDLE_WAIT_MS,
@@ -13,12 +13,7 @@ import {
 } from './session'
 import type { SessionDeps, SlotReading } from './session'
 
-const account: AppAccount = {
-  network: 'mainnet',
-  address: 'ADDR',
-  generation: 1,
-  seed: new Uint8Array(32),
-}
+const grant: AppGrant = { network: 'mainnet', token: 'TOKEN' }
 
 function deferred<T>() {
   let resolve!: (v: T) => void
@@ -32,21 +27,15 @@ function deferred<T>() {
 
 const model = { id: 'm' } as AssistantModel
 
-function approved(address: string): ConnectResult {
-  return {
-    kind: 'approved',
-    network: 'mainnet',
-    address,
-    generation: 1,
-    seed: new Uint8Array(32),
-  } as unknown as ConnectResult
-}
+const approved = (grantToken: string): ConnectResult => ({
+  kind: 'approved',
+  network: 'mainnet',
+  grantToken,
+})
 
-const toAppAccount: SessionDeps['toAppAccount'] = (r) => ({
+const toAppGrant: SessionDeps['toAppGrant'] = (r) => ({
   network: r.network,
-  address: r.address,
-  generation: r.generation,
-  seed: r.seed,
+  token: r.grantToken,
 })
 
 /** A chat whose `idle` the test settles by hand. */
@@ -68,12 +57,13 @@ function deps(over: Partial<SessionDeps> = {}): SessionDeps {
   return {
     network: 'mainnet',
     openConnect: vi.fn(),
-    toAppAccount: vi.fn(),
-    loadAccount: vi.fn(() => account),
-    saveAccount: vi.fn(() => true),
-    forgetAccount: vi.fn(),
+    toAppGrant: vi.fn(),
+    loadGrant: vi.fn(() => grant),
+    saveGrant: vi.fn(() => true),
+    forgetGrant: vi.fn(),
     startClient: vi.fn(async () => ({ close: vi.fn() }) as unknown as Client),
     stopClient: vi.fn(async () => {}),
+    waitForGrant: vi.fn(async () => {}),
     loadModels: vi.fn(async () => ({ choices: [], default: null })),
     readBalance: vi.fn(async () => 1_000_000n),
     readSlots: vi.fn(async () => ({ size: 2, open: 0, freeAt: null })),
@@ -136,11 +126,11 @@ describe('the session lifecycle', () => {
     const session = createAssistantSession({
       store: store(),
       month: () => '2026-12',
-      deps: deps({ loadAccount: vi.fn(() => null) }),
+      deps: deps({ loadGrant: vi.fn(() => null) }),
     })
     session.init()
     expect(session.get()).toMatchObject({
-      phase: 'no-account',
+      phase: 'not-connected',
       connect: { open: true, reason: 'first' },
     })
   })
@@ -164,10 +154,10 @@ describe('the session lifecycle', () => {
 })
 
 describe('a stop under way', () => {
-  it('a Forget during an account switch does not start the new account', async () => {
+  it('a Forget during a switch of grants does not start the new one', async () => {
     const stopping = deferred<void>()
     const { d, s } = session({
-      toAppAccount,
+      toAppGrant,
       openConnect: vi.fn(async () => approved('NEW')),
       stopClient: vi.fn(() => stopping.promise),
     })
@@ -178,17 +168,17 @@ describe('a stop under way', () => {
     await vi.waitFor(() => expect(d.stopClient).toHaveBeenCalled())
     expect(s.get()).toMatchObject({
       phase: 'starting',
-      account: { address: 'NEW' },
+      grant: { token: 'NEW' },
     })
 
     void s.forget()
     stopping.resolve()
     await flush()
     expect(d.startClient).toHaveBeenCalledTimes(1)
-    expect(s.get()).toMatchObject({ phase: 'no-account', account: null })
+    expect(s.get()).toMatchObject({ phase: 'not-connected', grant: null })
   })
 
-  it('a Forget during a retry does not start the account again', async () => {
+  it('a Forget during a retry does not start the grant again', async () => {
     const stopping = deferred<void>()
     const { d, s } = session({ stopClient: vi.fn(() => stopping.promise) })
     s.init()
@@ -199,13 +189,13 @@ describe('a stop under way', () => {
     stopping.resolve()
     await flush()
     expect(d.startClient).toHaveBeenCalledTimes(1)
-    expect(s.get().phase).toBe('no-account')
+    expect(s.get().phase).toBe('not-connected')
   })
 
-  it('a stopClient that rejects still lets the next account start', async () => {
+  it('a stopClient that rejects still lets the next grant start', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const { d, s } = session({
-      toAppAccount,
+      toAppGrant,
       openConnect: vi.fn(async () => approved('NEW')),
       stopClient: vi.fn(async () => {
         throw new Error('close failed')
@@ -216,13 +206,13 @@ describe('a stop under way', () => {
     s.showConnect('add-money')
     s.connect('1')
     await vi.waitFor(() => expect(d.startClient).toHaveBeenCalledTimes(2))
-    expect(vi.mocked(d.startClient).mock.calls[1][0].address).toBe('NEW')
+    expect(vi.mocked(d.startClient).mock.calls[1][0].token).toBe('NEW')
     await vi.waitFor(() => expect(s.get().phase).toBe('no-model'))
     expect(warn).toHaveBeenCalled()
     warn.mockRestore()
   })
 
-  it('a start waits for this tab’s own client to let go of the account', async () => {
+  it('a start waits for this tab’s own client to let go of the grant', async () => {
     const stopping = deferred<void>()
     const { d, s } = session({ stopClient: vi.fn(() => stopping.promise) })
     s.init()
@@ -310,7 +300,7 @@ describe('tearing down a chat still reading', () => {
     vi.useFakeTimers()
     void s.forget()
     // The panel moves on at once; only the teardown waits.
-    expect(s.get().phase).toBe('no-account')
+    expect(s.get().phase).toBe('not-connected')
     await vi.advanceTimersByTimeAsync(IDLE_WAIT_MS - 1)
     expect(chat.abort).not.toHaveBeenCalled()
     expect(d.stopClient).not.toHaveBeenCalled()
@@ -342,8 +332,8 @@ describe('tearing down a chat still reading', () => {
 })
 
 describe('a failed start', () => {
-  it('says the account is in use in another tab, in errorLine’s words', async () => {
-    const err = new AccountInUseError()
+  it('says the grant is in use in another tab, in errorLine’s words', async () => {
+    const err = new GrantInUseError()
     const { s } = session({
       startClient: vi.fn(async () => Promise.reject(err)),
     })
@@ -361,7 +351,7 @@ describe('connect attempts', () => {
       readBalance: vi.fn(async () => null),
     })
     s.init()
-    await vi.waitFor(() => expect(s.get().balance.kind).toBe('closed'))
+    await vi.waitFor(() => expect(s.get().balance.kind).toBe('off'))
     s.connect('1')
     expect(s.get().connect.busy).toBe(true)
     await s.refreshBalance()
@@ -377,8 +367,8 @@ describe('connect attempts', () => {
   it('Forget closes the window, and a late approval starts nothing', async () => {
     const result = deferred<ConnectResult>()
     const { d, s } = session({
-      toAppAccount,
-      loadAccount: vi.fn(() => null),
+      toAppGrant,
+      loadGrant: vi.fn(() => null),
       openConnect: vi.fn(() => result.promise),
     })
     s.init()
@@ -389,7 +379,7 @@ describe('connect attempts', () => {
     expect(s.get().connect.busy).toBe(false)
     result.resolve(approved('LATE'))
     await flush()
-    expect(d.saveAccount).not.toHaveBeenCalled()
+    expect(d.saveGrant).not.toHaveBeenCalled()
     expect(d.startClient).not.toHaveBeenCalled()
   })
 
@@ -397,8 +387,8 @@ describe('connect attempts', () => {
     const first = deferred<ConnectResult>()
     const second = deferred<ConnectResult>()
     const { d, s } = session({
-      toAppAccount,
-      loadAccount: vi.fn(() => null),
+      toAppGrant,
+      loadGrant: vi.fn(() => null),
       openConnect: vi
         .fn()
         .mockImplementationOnce(() => first.promise)
@@ -410,15 +400,15 @@ describe('connect attempts', () => {
     s.connect('1')
     first.resolve(approved('OLD'))
     await flush()
-    expect(d.saveAccount).not.toHaveBeenCalled()
+    expect(d.saveGrant).not.toHaveBeenCalled()
     second.resolve(approved('NEW'))
     await vi.waitFor(() => expect(d.startClient).toHaveBeenCalledTimes(1))
-    expect(vi.mocked(d.startClient).mock.calls[0][0].address).toBe('NEW')
+    expect(vi.mocked(d.startClient).mock.calls[0][0].token).toBe('NEW')
   })
 
   it('dispose closes an open window', () => {
     const { d, s } = session({
-      loadAccount: vi.fn(() => null),
+      loadGrant: vi.fn(() => null),
       openConnect: vi.fn(() => new Promise<ConnectResult>(() => {})),
     })
     s.init()
@@ -428,23 +418,201 @@ describe('connect attempts', () => {
   })
 })
 
-describe('the account lock', () => {
+describe('a change to the same grant', () => {
+  const other = { id: 'other' } as AssistantModel
+
+  async function readyThenChanged(
+    after: Awaited<ReturnType<SessionDeps['loadModels']>> | Error,
+  ) {
+    const loadModels = vi
+      .fn<SessionDeps['loadModels']>()
+      .mockResolvedValueOnce({ choices: [model, other], default: model })
+    if (after instanceof Error) loadModels.mockRejectedValue(after)
+    else loadModels.mockResolvedValue(after)
+    const { d, s } = session({
+      toAppGrant,
+      loadModels,
+      openConnect: vi.fn(async () => approved(grant.token)),
+      createChat: vi.fn(() => fakeChat(Promise.resolve())),
+    })
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    s.setModel('other')
+    vi.mocked(d.readBalance).mockClear()
+    s.showConnect('add-money')
+    s.connect('1')
+    await vi.waitFor(() => expect(loadModels).toHaveBeenCalledTimes(2))
+    await flush()
+    // The conversation carries on with the client it has.
+    expect(d.startClient).toHaveBeenCalledTimes(1)
+    expect(d.stopClient).not.toHaveBeenCalled()
+    return { d, s, loadModels }
+  }
+
+  it('lists the models of the operators picked now, keeping the one in use', async () => {
+    const third = { id: 'third' } as AssistantModel
+    const { d, s, loadModels } = await readyThenChanged({
+      choices: [third, other],
+      default: third,
+    })
+    expect(s.get()).toMatchObject({
+      phase: 'ready',
+      models: [third, other],
+      modelId: 'other',
+    })
+    // The balance's read is the one the model list then goes by.
+    expect(vi.mocked(d.readBalance).mock.invocationCallOrder[0]).toBeLessThan(
+      loadModels.mock.invocationCallOrder[1],
+    )
+  })
+
+  it('moves to the best model when the one in use is gone', async () => {
+    const { s } = await readyThenChanged({ choices: [model], default: model })
+    expect(s.get()).toMatchObject({ models: [model], modelId: 'm' })
+  })
+
+  it('keeps the models it had when they can’t be listed', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { s } = await readyThenChanged(new Error('offline'))
+    expect(s.get()).toMatchObject({
+      phase: 'ready',
+      models: [model, other],
+      modelId: 'other',
+    })
+    warn.mockRestore()
+  })
+
+  it('lists none when the operators picked now serve none, and keeps the conversation', async () => {
+    const { d, s, loadModels } = await readyThenChanged({
+      choices: [],
+      default: null,
+    })
+    expect(s.get()).toMatchObject({ phase: 'ready', models: [] })
+    expect(s.get().chat).toBe(vi.mocked(d.createChat).mock.results[0].value)
+
+    // Other operators again: the model that was in use is still the one picked.
+    loadModels.mockResolvedValue({ choices: [model, other], default: model })
+    await s.refreshGrant()
+    expect(s.get()).toMatchObject({ models: [model, other], modelId: 'other' })
+    expect(d.createChat).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads the grant again as the change lands', async () => {
+    vi.useFakeTimers()
+    try {
+      const readBalance = vi
+        .fn<SessionDeps['readBalance']>()
+        .mockResolvedValue(1_000_000n)
+      const { s } = session({
+        toAppGrant,
+        loadModels: vi.fn(async () => ({ choices: [model], default: model })),
+        openConnect: vi.fn(async () => approved(grant.token)),
+        createChat: vi.fn(() => fakeChat(Promise.resolve())),
+        readBalance,
+      })
+      s.init()
+      await vi.advanceTimersByTimeAsync(0)
+      s.connect('5')
+      await vi.advanceTimersByTimeAsync(0)
+      // The network node read from hasn't seen the money yet.
+      expect(s.get().balance).toEqual({ kind: 'ok', micro: 1_000_000n })
+      readBalance.mockResolvedValue(5_000_000n)
+      await vi.advanceTimersByTimeAsync(BALANCE_REREAD_MS[0])
+      expect(s.get().balance).toEqual({ kind: 'ok', micro: 5_000_000n })
+      await s.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('opens a chat when there was no model to use and now there is', async () => {
+    const loadModels = vi
+      .fn<SessionDeps['loadModels']>()
+      .mockResolvedValueOnce({ choices: [], default: null })
+      .mockResolvedValue({ choices: [model], default: model })
+    const { d, s } = session({
+      toAppGrant,
+      loadModels,
+      openConnect: vi.fn(async () => approved(grant.token)),
+      createChat: vi.fn(() => fakeChat(Promise.resolve())),
+    })
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('no-model'))
+    s.showConnect('add-money')
+    s.connect('1')
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    expect(s.get().modelId).toBe('m')
+    expect(d.startClient).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('a new grant', () => {
+  const connected = (over: Partial<SessionDeps>) => {
+    const { d, s } = session({
+      loadGrant: vi.fn(() => null),
+      toAppGrant,
+      loadModels: vi.fn(async () => ({ choices: [model], default: model })),
+      openConnect: vi.fn(async () => approved('NEW')),
+      createChat: vi.fn(() => fakeChat(Promise.resolve())),
+      ...over,
+    })
+    s.init()
+    s.connect('1')
+    return { d, s }
+  }
+
+  // Read too soon it looks switched off, and serves no models.
+  it('is waited for before its balance or its models are read', async () => {
+    const there = deferred<void>()
+    const { d, s } = connected({ waitForGrant: vi.fn(() => there.promise) })
+    await vi.waitFor(() => expect(d.waitForGrant).toHaveBeenCalled())
+    await flush()
+    expect(s.get().phase).toBe('starting')
+    expect(d.readBalance).not.toHaveBeenCalled()
+    expect(d.loadModels).not.toHaveBeenCalled()
+    there.resolve()
+    await vi.waitFor(() => expect(s.get().phase).toBe('ready'))
+    await s.dispose()
+  })
+
+  it('a Forget while it is waited for leaves nothing started', async () => {
+    const there = deferred<void>()
+    const { d, s } = connected({ waitForGrant: vi.fn(() => there.promise) })
+    await vi.waitFor(() => expect(d.waitForGrant).toHaveBeenCalled())
+    const forgotten = s.forget()
+    there.resolve()
+    await forgotten
+    await flush()
+    expect(s.get().phase).toBe('not-connected')
+    expect(d.stopClient).toHaveBeenCalledTimes(1)
+    expect(d.loadModels).not.toHaveBeenCalled()
+  })
+
+  it('a saved one is not waited for', async () => {
+    const { d, s } = session()
+    s.init()
+    await vi.waitFor(() => expect(s.get().phase).toBe('no-model'))
+    expect(d.waitForGrant).not.toHaveBeenCalled()
+  })
+})
+
+describe('the grant’s lock', () => {
   // Like `startClient`'s Web Lock, which is per origin: a second start for
-  // an address rejects while an earlier client for it is still held, in this
+  // a grant rejects while an earlier client for it is still held, in this
   // tab or another, until its `stopClient` finishes.
   function lockedOrigin(otherTab = false) {
-    const held = new Set<string>(otherTab ? [account.address] : [])
+    const held = new Set<string>(otherTab ? [grant.token] : [])
     const stops: (() => void)[] = []
-    const startClient = vi.fn(async (a: AppAccount) => {
-      if (held.has(a.address)) throw new AccountInUseError()
-      held.add(a.address)
-      return { address: a.address, close: vi.fn() } as unknown as Client
+    const startClient = vi.fn(async (g: AppGrant) => {
+      if (held.has(g.token)) throw new GrantInUseError()
+      held.add(g.token)
+      return { token: g.token, close: vi.fn() } as unknown as Client
     })
     const stopClient = vi.fn(
       (c: Client) =>
         new Promise<void>((resolve) => {
           stops.push(() => {
-            held.delete((c as unknown as { address: string }).address)
+            held.delete((c as unknown as { token: string }).token)
             resolve()
           })
         }),
@@ -467,7 +635,7 @@ describe('the account lock', () => {
     void s.dispose()
     s.init()
     // The first client arrives late and is being stopped: the second start
-    // waits for it rather than finding the account "in use".
+    // waits for it rather than finding the grant "in use".
     await vi.waitFor(() => expect(lock.stopClient).toHaveBeenCalledTimes(1))
     await flush()
     expect(d.startClient).toHaveBeenCalledTimes(1)
@@ -517,14 +685,14 @@ describe('the account lock', () => {
     const lock = lockedOrigin()
     const { s } = session({
       ...lock,
-      toAppAccount,
-      openConnect: vi.fn(async () => approved(account.address)),
+      toAppGrant,
+      openConnect: vi.fn(async () => approved(grant.token)),
     })
     s.init()
     await vi.waitFor(() => expect(s.get().phase).toBe('no-model'))
     void s.forget()
     expect(s.get()).toMatchObject({
-      phase: 'no-account',
+      phase: 'not-connected',
       connect: { open: true, reason: 'first' },
     })
     s.connect('1')
@@ -535,16 +703,16 @@ describe('the account lock', () => {
     await vi.waitFor(() => expect(s.get().phase).toBe('no-model'))
   })
 
-  it('another tab holding the account is reported, and Try again asks again', async () => {
+  it('another tab holding the grant is reported, and Try again asks again', async () => {
     const lock = lockedOrigin(true)
     const { s } = session({ ...lock })
     s.init()
     await vi.waitFor(() => expect(s.get().phase).toBe('failed'))
-    expect(s.get().error).toBe(errorLine(new AccountInUseError()))
+    expect(s.get().error).toBe(errorLine(new GrantInUseError()))
     s.retry()
     await vi.waitFor(() => expect(lock.startClient).toHaveBeenCalledTimes(2))
     await vi.waitFor(() => expect(s.get().phase).toBe('failed'))
-    expect(s.get().error).toBe(errorLine(new AccountInUseError()))
+    expect(s.get().error).toBe(errorLine(new GrantInUseError()))
   })
 })
 

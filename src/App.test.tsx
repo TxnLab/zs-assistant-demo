@@ -4,20 +4,21 @@ import { App } from './App'
 import { createStore, searchTransactions } from './data'
 import type { Store } from './data'
 import { realDeps } from './ui/assistant/session'
+import type { SessionDeps } from './ui/assistant/session'
 import { categoryKey, clearHighlights, highlight } from './ui/highlight'
 
 // A fixed today, so the twelve seeded months are 2026-01 .. 2026-12 and the
 // newest one is under way (ten days in).
 const today = () => new Date(2026, 11, 10)
 
-// No saved account: the assistant shows its connect form and never reaches
-// the network. Its own tests are in src/ui/assistant.
-const noAccount = { ...realDeps, loadAccount: () => null }
+// No saved grant: the assistant shows its connect form and never reaches the
+// network. Its own tests are in src/ui/assistant.
+const noGrant: SessionDeps = { ...realDeps, loadGrant: () => null }
 
 function setup() {
   const store = createStore({ storage: undefined, now: today })
   const user = userEvent.setup()
-  render(<App store={store} now={today} assistantDeps={noAccount} />)
+  render(<App store={store} now={today} assistantDeps={noGrant} />)
   return { store, user }
 }
 

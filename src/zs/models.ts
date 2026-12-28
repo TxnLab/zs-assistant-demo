@@ -1,7 +1,7 @@
 /**
  * Which models the assistant answers with, and which nodes may serve them.
  */
-import type { Client, ModelCapacity, Operator } from '@txnlab/zerosignal'
+import type { Client, Operator } from '@txnlab/zerosignal'
 
 type ModelGroup = NonNullable<Awaited<ReturnType<Client['modelGroups']>>>[0]
 
@@ -54,7 +54,7 @@ function assistantModel(group: ModelGroup): AssistantModel | null {
   if ((d.context_window ?? 0) < MIN_CONTEXT_WINDOW) return null
   if ((d.tags ?? []).some((t) => UNSUITED_TAG.test(t))) return null
   // The listed rate is the lowest non-zero one any node asks, so zero means
-  // no node charges for it: there is no node `admitsNode` would take.
+  // no node charges for it, and a grant pays for no free answer.
   if (!d.input_rate_usd_per_1m && !d.output_rate_usd_per_1m) return null
   return {
     id: group.id,
@@ -102,10 +102,11 @@ export async function loadModels(
   client: Client,
   signal?: AbortSignal,
 ): Promise<{ choices: AssistantModel[]; default: AssistantModel | null }> {
-  // Ungrouped only when the registry can't group: each id is then its own.
+  // Ungrouped only when the catalog can't group: each id is then its own.
+  // `client.catalog`, not `client.registry`, which lists every operator's.
   const groups =
     (await client.modelGroups(signal)) ??
-    (await client.registry.allModelDetails?.(signal))?.map((details) => ({
+    (await client.catalog.allModelDetails?.(signal))?.map((details) => ({
       id: details.id,
       members: [details.id],
       details,
@@ -141,19 +142,13 @@ export function maxOutputFor(model: AssistantModel): number {
  */
 export const FAIR_PRICE_FACTOR = 1.5
 
-// A free node asks no token rate at all; the SPEC has a free model skip any
-// minimum charge too, so its ticket is priced at 0.
-const free = (c: ModelCapacity) => !c.inputUsdPer1m && !c.outputUsdPer1m
-
 /**
  * Whether `op` may take this app's turn for `model` (`Request.admitNode`).
- * The SDK's routing does not check the request against these, and each
- * refusal here saves a reserve, or a paid turn, that would go wrong:
+ * The SDK already keeps to the operators the user picked, and off nodes that
+ * serve the model free, which a grant can't pay. Its routing does not check
+ * the request against these, and each refusal here saves a reserve, or a paid
+ * turn, that would go wrong:
  *
- * - a node serving the model free. Free answers are rationed per account
- *   (20 a day, on chain), and once they are spent a free node's refusal
- *   stops the whole turn, as kind `funds`: "add money" to an account that has
- *   plenty. `ticketSpendGuard` refuses a free ticket too.
  * - a node pricing it far above the cheapest (FAIR_PRICE_FACTOR).
  * - a node that says it can't use tools, or lacks web search when the turn
  *   sends it.
@@ -169,7 +164,6 @@ export function admitsNode(
   for (const id of model.members) {
     const c = op.modelCapacities[id]
     if (!c) continue
-    if (free(c)) return false
     const fair = (rate: number, cheapest: number) =>
       // A hair over, so float rounding never refuses a node exactly at it.
       rate <= cheapest * FAIR_PRICE_FACTOR + 1e-9

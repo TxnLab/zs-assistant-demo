@@ -35,16 +35,16 @@ export interface Sent {
 }
 
 /**
- * A chain whose account never has a ticket open but this page's, and whose
- * pool backs more slots than any Client here has.
+ * A chain whose grant never has a ticket open but this page's, and allows more
+ * than any gate here gives out.
  */
 export const emptyChain = (): SlotsChain => ({
-  readPool: async () => ({ open: 0, backed: 1_000 }),
+  readCount: async () => ({ open: 0, allowed: 1_000 }),
   freeAt: async () => null,
 })
 
 /**
- * A Client playing `scripts` in order, its slot gate reading `chain`.
+ * A Client playing `scripts` in order, its gate of `slots` reading `chain`.
  * `signals` holds the signal each turn's stream was given.
  */
 export function fakeClient(
@@ -55,7 +55,6 @@ export function fakeClient(
   const sent: Sent[] = []
   const signals: (AbortSignal | undefined)[] = []
   const client = {
-    config: { concurrentSlots: slots },
     stream(request: Request, signal?: AbortSignal) {
       const script = scripts.shift()
       if (!script) throw new Error('no turn scripted')
@@ -64,7 +63,7 @@ export function fakeClient(
       return fakeStream(script, signal)
     },
   } as unknown as Client
-  slotsFor(client, chain)
+  slotsFor(client, chain, slots)
   return { client, sent, signals }
 }
 
@@ -208,10 +207,10 @@ export const paidCalls = (
   ],
 })
 
-export const poolFull = (retryAfter = 2000) =>
+export const slotsFull = (retryAfter = 2000) =>
   new ZsError({
     kind: 'busy',
-    code: 'mbr_pool_exhausted',
+    code: 'grant_key_too_many_tickets',
     message: 'all slots in use',
     retryAfter,
     paid: true,
